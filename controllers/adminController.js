@@ -2,14 +2,15 @@ const Book = require("../models/Book");
 const Chapter = require("../models/Chapter");
 const User = require("../models/User");
 const Vocab = require("../models/Vocab");
-const { uploadImage, deleteImage } = require("../utils/s3")
-
+const { uploadImage, deleteImage } = require("../utils/s3");
+const UserNovelProgress = require("../models/UserNovelProgress");
+const { notifyReadersOfNewChapters } = require("../services/bookNotification.service");
 
 // @description: Add a new book
 // @route POST /api/v1/admin/books
 // @access private (Admin)
 const addBook = async (req, res) => {
-	const { title, author, description, category, country, tags, status, buyMeACoffeeLink } = req.body;
+	const { title, author, description, category, country, tags, status, buyMeACoffeeLink, isPublished } = req.body;
 	// Validate tags
 	if (!tags) {
 		return res.status(400).json({
@@ -45,6 +46,7 @@ const addBook = async (req, res) => {
 			tags: tagsArr,
 			status,
 			buyMeACoffeeLink,
+			isPublished: isPublished !== undefined ? isPublished : true,
 			bookImage: bookImageUrl,
 			uploadedBy: req.user._id,
 		});
@@ -67,7 +69,7 @@ const addBook = async (req, res) => {
 // @access private (Admin)
 const updateBook = async (req, res) => {
 	const { bookId } = req.params;
-	let { title, author, description, category, country, tags, status, buyMeACoffeeLink } = req.body;
+	let { title, author, description, category, country, tags, status, buyMeACoffeeLink, isPublished } = req.body;
 
 	try {
 		const book = await Book.findById(bookId);
@@ -116,6 +118,10 @@ const updateBook = async (req, res) => {
 		// Check for undefined so the admin can explicitly remove the link by sending an empty string or null
 		if (buyMeACoffeeLink !== undefined) {
 			book.buyMeACoffeeLink = buyMeACoffeeLink;
+		}
+
+		if (isPublished !== undefined) {
+			book.isPublished = isPublished === 'true' || isPublished === true;
 		}
 
 		// Prevent automatic updatedAt change on save
@@ -209,7 +215,7 @@ const getChapter = async (req, res) => {
 // @route POST /api/v1/admin/books/:bookId/chapters
 // @access private (Admin)
 const addChapter = async (req, res) => {
-	const { title, content, isLocked, coinCost, scheduledReleaseDate } = req.body;
+	const { title, content, isLocked, coinCost, scheduledReleaseDate, chapterNo } = req.body;
 	const { bookId } = req.params;
 
 	try {
@@ -222,10 +228,37 @@ const addChapter = async (req, res) => {
 			});
 		}
 
-		// Determine the next chapter number based on the current chapters
-		const chapterCount = await Chapter.countDocuments({ book: bookId });
-		// console.log("chapterCount", chapterCount);
-		const newChapterNumber = chapterCount + 1;
+		// Determine the next chapter number (use custom if provided, otherwise auto-increment from highest)
+		let newChapterNumber;
+		if (chapterNo !== undefined && chapterNo !== null && chapterNo !== "") {
+			const parsedNo = Number(chapterNo);
+			if (!Number.isInteger(parsedNo) || parsedNo < 1) {
+				return res.status(400).json({
+					status: "fail",
+					error: "chapterNo must be a positive integer (1 or greater).",
+				});
+			}
+
+			// Check for collision on this book
+			const existingChapter = await Chapter.exists({
+				book: bookId,
+				chapterNo: parsedNo,
+			});
+			if (existingChapter) {
+				return res.status(409).json({
+					status: "fail",
+					error: `Chapter ${parsedNo} already exists for this book.`,
+				});
+			}
+
+			newChapterNumber = parsedNo;
+		} else {
+			const lastChapter = await Chapter.findOne({ book: bookId })
+				.sort({ chapterNo: -1 })
+				.select("chapterNo")
+				.lean();
+			newChapterNumber = lastChapter ? lastChapter.chapterNo + 1 : 1;
+		}
 
 		// Logic for locking
 		let finalIsLocked;
@@ -260,11 +293,24 @@ const addChapter = async (req, res) => {
 		book.chapters.push(newChapter._id);
 		await book.save();
 
+		// Notify eligible readers (>= 80% read) in the background
+		notifyReadersOfNewChapters({
+			bookId: book._id,
+			newChapters: [newChapter],
+		});
+
 		res.status(201).json({
 			status: "success",
 			data: newChapter
 		});
 	} catch (error) {
+		// Handle race-condition duplicate key error if unique index is present
+		if (error.code === 11000) {
+			return res.status(409).json({
+				status: "fail",
+				error: "That chapter number already exists for this book.",
+			});
+		}
 		res.status(400).json({ status: "fail", error: error.message });
 	}
 };
@@ -272,10 +318,9 @@ const addChapter = async (req, res) => {
 // @description: Update a chapter
 // @route PUT /api/v1/admin/chapters/:chapterId
 // @access private (Admin)
-// Update Chapter
 const updateChapter = async (req, res) => {
 	const { chapterId } = req.params;
-	const { title, content, isLocked, coinCost, scheduledReleaseDate } = req.body;
+	const { title, content, isLocked, coinCost, scheduledReleaseDate, chapterNo } = req.body;
 
 	try {
 		const chapter = await Chapter.findById(chapterId);
@@ -286,9 +331,36 @@ const updateChapter = async (req, res) => {
 			});
 		}
 
+		// Safely validate and update chapterNo if provided and changed
+		if (chapterNo !== undefined && chapterNo !== null && chapterNo !== "") {
+			const parsedNo = Number(chapterNo);
+			if (!Number.isInteger(parsedNo) || parsedNo < 1) {
+				return res.status(400).json({
+					status: "fail",
+					error: "chapterNo must be a positive integer (1 or greater).",
+				});
+			}
+
+			if (parsedNo !== chapter.chapterNo) {
+				const duplicate = await Chapter.exists({
+					book: chapter.book,
+					chapterNo: parsedNo,
+					_id: { $ne: chapter._id },
+				});
+				if (duplicate) {
+					return res.status(409).json({
+						status: "fail",
+						error: `Chapter ${parsedNo} already exists for this book.`,
+					});
+				}
+				chapter.chapterNo = parsedNo;
+			}
+		}
+
 		// Update the chapter fields
 		chapter.title = title || chapter.title;
 		chapter.content = content || chapter.content;
+
 		// Check if the lock status is changing
 		const previousIsLocked = chapter.isLocked;
 		const newIsLocked = isLocked !== undefined ? isLocked : chapter.isLocked;
@@ -315,6 +387,12 @@ const updateChapter = async (req, res) => {
 			data: updatedChapter,
 		});
 	} catch (error) {
+		if (error.code === 11000) {
+			return res.status(409).json({
+				status: "fail",
+				error: "That chapter number already exists for this book.",
+			});
+		}
 		res.status(400).json({
 			status: "fail",
 			error: error.message,
@@ -325,7 +403,6 @@ const updateChapter = async (req, res) => {
 // @description: Delete a chapter
 // @route DELETE /api/v1/admin/books/:bookId/chapters/:chapterId
 // @access private (Admin)
-// Delete Chapter
 const deleteChapter = async (req, res) => {
 	const { chapterId, bookId } = req.params;
 
@@ -338,17 +415,94 @@ const deleteChapter = async (req, res) => {
 			});
 		}
 
-		// Remove chapter from book's chapters array
-		await Book.findByIdAndUpdate(bookId, {
-			$pull: { chapters: chapterId },
-		});
+		// 1. Remove chapter from book's chapters array and clean up user read progress
+		await Promise.all([
+			Book.findByIdAndUpdate(bookId, {
+				$pull: { chapters: chapterId },
+			}),
+			UserNovelProgress.updateMany(
+				{ book: bookId },
+				{ $pull: { readChapters: chapterId, qualifiedPremiumChapters: chapterId } }
+			),
+		]);
 
-		// Delete the chapter
-		await Chapter.deleteOne({ _id: chapterId })
+		// 2. Delete the chapter
+		await Chapter.deleteOne({ _id: chapterId });
+
+		// 3. Lower lastNotifiedChapterNo if the deleted chapter was the latest notified one
+		const highestRemaining = await Chapter.findOne({ book: bookId })
+			.sort({ chapterNo: -1 })
+			.select("chapterNo")
+			.lean();
+		const newMaxChapterNo = highestRemaining ? highestRemaining.chapterNo : 0;
+
+		await UserNovelProgress.updateMany(
+			{ book: bookId, lastNotifiedChapterNo: { $gt: newMaxChapterNo } },
+			{ $set: { lastNotifiedChapterNo: newMaxChapterNo } }
+		);
 
 		res.status(200).json({
 			status: "success",
 			message: "Chapter deleted successfully",
+		});
+	} catch (error) {
+		res.status(500).json({
+			status: "fail",
+			error: error.message,
+		});
+	}
+};
+
+// @description: Swap chapter numbers between two chapters of the same book
+// @route PATCH /api/v1/admin/books/:bookId/chapters/swap
+// @access private (Admin)
+const swapChapterNumbers = async (req, res) => {
+	const { bookId } = req.params;
+	const { chapterIdA, chapterIdB } = req.body;
+
+	try {
+		if (!chapterIdA || !chapterIdB) {
+			return res.status(400).json({
+				status: "fail",
+				error: "Both chapterIdA and chapterIdB are required.",
+			});
+		}
+
+		if (chapterIdA === chapterIdB) {
+			return res.status(400).json({
+				status: "fail",
+				error: "Cannot swap a chapter with itself.",
+			});
+		}
+
+		const [chapterA, chapterB] = await Promise.all([
+			Chapter.findOne({ _id: chapterIdA, book: bookId }),
+			Chapter.findOne({ _id: chapterIdB, book: bookId }),
+		]);
+
+		if (!chapterA || !chapterB) {
+			return res.status(404).json({
+				status: "fail",
+				error: "One or both chapters were not found in this book.",
+			});
+		}
+
+		const numA = chapterA.chapterNo;
+		const numB = chapterB.chapterNo;
+		const tempNo = -Math.abs(numA) - 100000;
+
+		// 3-step atomic swap via temporary negative number to avoid E11000 unique collisions
+		await Chapter.updateOne({ _id: chapterA._id }, { $set: { chapterNo: tempNo } });
+		await Chapter.updateOne({ _id: chapterB._id }, { $set: { chapterNo: numA } });
+		await Chapter.updateOne({ _id: chapterA._id }, { $set: { chapterNo: numB } });
+
+		res.status(200).json({
+			status: "success",
+			message: `Swapped Chapter ${numA} and Chapter ${numB}.`,
+			data: [
+				{ _id: chapterA._id, title: chapterA.title, chapterNo: numB },
+				{ _id: chapterB._id, title: chapterB.title, chapterNo: numA },
+			],
 		});
 	} catch (error) {
 		res.status(500).json({
@@ -390,4 +544,4 @@ const getDashboardStats = async (req, res) => {
 	}
 };
 
-module.exports = { addBook, addChapter, updateBook, deleteBook, getChapter, updateChapter, deleteChapter, getDashboardStats };
+module.exports = { addBook, addChapter, updateBook, deleteBook, getChapter, updateChapter, deleteChapter, getDashboardStats, swapChapterNumbers };
