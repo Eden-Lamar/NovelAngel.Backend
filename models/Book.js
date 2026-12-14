@@ -131,6 +131,12 @@ const bookSchema = new Schema({
 		index: true
 	},
 
+	isPublished: {
+		type: Boolean,
+		default: true,
+		index: true,
+	},
+
 }, { timestamps: true });
 
 // Add a Pre-save hook to generate the slug
