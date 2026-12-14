@@ -6,6 +6,14 @@ const User = require('../models/User');
 const Comment = require('../models/Comment');
 const { calculateTimeAgo } = require("../utils/helpFunction")
 const { getRecommendedBooks } = require("../utils/bookRecommendations")
+const { spendCoinsForChapter } = require('../services/wallet.service');
+const UserNovelProgress = require('../models/UserNovelProgress');
+const { generateBookUnsubscribeToken } = require('../services/bookNotification.service');
+
+// Helper function to determine visibility filter based on user role
+const getVisibilityFilter = (req) => {
+	return req.user?.role === 'admin' ? {} : { isPublished: { $ne: false } };
+};
 
 
 // @description: Search and filter books based on query parameters
@@ -18,7 +26,7 @@ const searchBooks = async (req, res) => {
 		const { keyword, category, tags, status, page = 1, limit = 10 } = req.query;
 
 		// 2. Initialize the query object
-		let query = {};
+		let query = { ...getVisibilityFilter(req) };
 
 		// 3. Keyword Search on Title and Author
 		if (keyword) {
@@ -54,7 +62,7 @@ const searchBooks = async (req, res) => {
 		console.log(query);
 		// 8. Execute the Query with Filters, Sorting, and Pagination
 		const booksPromise = Book.find(query)
-			.select('title slug author description category chapters bookImage tags status likeCount country views isAutoUnlockEnabled autoUnlockCount autoUnlockTime buyMeACoffeeLink')
+			.select('title slug author description category chapters bookImage tags status likeCount country views isAutoUnlockEnabled autoUnlockCount autoUnlockTime buyMeACoffeeLink, isPublished')
 			.sort({ createdAt: -1 }) // Apply sorting
 			.skip(skip) // Skip books for pagination
 			.limit(limitNumber) // Limit the number of books returned
@@ -98,7 +106,10 @@ const getBookBySlug = async (req, res) => {
 
 		// Allow fetching by both ObjectId (old links) or Slug (new links)
 		const isObjectId = mongoose.Types.ObjectId.isValid(identifier);
-		const query = isObjectId ? { _id: identifier } : { slug: identifier };
+		const query = {
+			...(isObjectId ? { _id: identifier } : { slug: identifier }),
+			...getVisibilityFilter(req),
+		};
 
 		// Find the book by query and populate the uploadedBy field with user details
 		const book = await Book.findOne(query)
@@ -143,7 +154,7 @@ const getBookComments = async (req, res) => {
 		const skip = (page - 1) * limit;
 
 		// Verify that the book exists
-		const book = await Book.findById(bookId);
+		const book = await Book.findOne({ _id: bookId, ...getVisibilityFilter(req) });
 		if (!book) {
 			return res.status(404).json({
 				status: 'fail',
@@ -189,7 +200,7 @@ const getBookWithComments = async (req, res) => {
 		const skip = (page - 1) * limit;
 
 		const [book, comments, totalComments] = await Promise.all([
-			Book.findById(id)
+			Book.findOne({ _id: id, ...getVisibilityFilter(req) })
 				.populate('uploadedBy', 'username -_id')
 				.populate('chapters', 'title chapterNo'),
 			Comment.find({ book: id })
@@ -237,8 +248,10 @@ const getChapterBySlugAndNumber = async (req, res) => {
 		const userId = req.user ? req.user._id : null; // Only available for logged-in users
 
 		const isObjectId = mongoose.Types.ObjectId.isValid(identifier);
-		const bookQuery = isObjectId ? { _id: identifier } : { slug: identifier };
-
+		const bookQuery = {
+			...(isObjectId ? { _id: identifier } : { slug: identifier }),
+			...getVisibilityFilter(req),
+		};
 		// Verify that the book exists
 		const book = await Book.findOne(bookQuery);
 		if (!book) {
@@ -366,7 +379,36 @@ const getChapterBySlugAndNumber = async (req, res) => {
 				user.readingHistory.pop(); // Remove the last item (oldest)
 			}
 
-			await user.save(); // Save the updated user with new reading history
+			const dbTasks = [user.save()];
+
+			// Only track novel notification progress for regular readers
+			if (user.role === 'user') {
+				dbTasks.push(
+					(async () => {
+						const progress = await UserNovelProgress.findOneAndUpdate(
+							{ user: user._id, book: book._id },
+							{
+								$addToSet: { readChapters: chapter._id },
+								$set: { lastReadAt: new Date() },
+							},
+							{ upsert: true, new: true }
+						);
+						const totalChapters = book.chapters?.length || 0;
+						const minRequired = Math.ceil(totalChapters * 0.8);
+
+						if (
+							!progress.isSubscribedToUpdates &&
+							totalChapters >= 3 &&
+							progress.readChapters.length >= minRequired
+						) {
+							progress.isSubscribedToUpdates = true;
+							await progress.save();
+						}
+					})()
+				);
+			}
+
+			await Promise.all(dbTasks);
 		}
 
 		res.status(200).json({
@@ -402,71 +444,45 @@ const unlockChapter = async (req, res) => {
 		const { bookId, chapterId } = req.params;
 		const userId = req.user._id;
 
-		// Find the chapter
-		const chapter = await Chapter.findOne({ _id: chapterId, book: bookId });
-		if (!chapter) {
+		const [chapter, book] = await Promise.all([
+			Chapter.findOne({ _id: chapterId, book: bookId }),
+			Book.findOne({ _id: bookId, ...getVisibilityFilter(req) }).select('title'),
+		]);
+
+		if (!chapter || !book) {
 			return res.status(404).json({
 				status: 'fail',
-				message: 'Chapter not found'
+				message: 'Book or chapter not found',
 			});
 		}
 
-		// Check if chapter is locked
 		if (!chapter.isLocked) {
 			return res.status(400).json({
 				status: 'fail',
-				message: 'Chapter is already free'
+				message: 'Chapter is already free',
 			});
 		}
 
-		// Find the user
-		// Also select the 'role' field
-		const user = await User.findById(userId).select("coinBalance unlockedChapters role");
-		if (!user) {
-			return res.status(404).json({
-				status: 'fail',
-				message: 'User not found'
-			});
-		}
-
-		// Add check to prevent admins from unlocking
-		if (user.role === 'admin') {
-			return res.status(403).json({
-				status: 'fail',
-				message: 'Admins do not need to unlock chapters, access is free'
-			});
-		}
-
-		// Check if chapter is already unlocked
-		if (user.unlockedChapters.some(id => id.equals(chapter._id))) {
-			return res.status(400).json({
-				status: 'fail',
-				message: 'Chapter already unlocked'
-			});
-		}
-
-		// Check if user has enough coins
-		if (user.coinBalance < chapter.coinCost) {
-			return res.status(400).json({
-				status: 'fail',
-				message: "Insufficient coins"
-			});
-		}
-
-		// Deduct coins and unlock
-		user.coinBalance -= chapter.coinCost;
-		user.unlockedChapters.push(chapter._id);
-		await user.save();
+		const result = await spendCoinsForChapter({
+			userId,
+			chapter,
+			bookTitle: book.title,
+		});
 
 		res.status(200).json({
 			status: 'success',
 			message: 'Chapter unlocked successfully',
-			remainingCoins: user.coinBalance
+			remainingCoins: result.remainingPurchasedCoins, // Preserves existing frontend key
+			remainingBonusCoins: result.remainingBonusCoins,
+			breakdown: {
+				purchasedCoinsSpent: result.purchasedCoinsSpent,
+				bonusCoinsSpent: result.bonusCoinsSpent,
+			},
 		});
 	} catch (error) {
-		res.status(500).json({
+		res.status(error.statusCode || 500).json({
 			status: 'fail',
-			message: error.message
+			message: error.message,
 		});
 	}
 };
@@ -478,7 +494,7 @@ const unlockChapter = async (req, res) => {
 const getNewBooks = async (req, res) => {
 	try {
 		// 1. Fetch the 10 newest books, sorted by creation date in descending order
-		const books = await Book.find()
+		const books = await Book.find(getVisibilityFilter(req))
 			.sort({ createdAt: -1 }) // Sort by createdAt field in descending order
 			.limit(10); // Limit to 10 books
 
@@ -505,6 +521,7 @@ const getLatestUpdatedBooks = async (req, res) => {
 			// Only include books with chapters and valid status
 			{
 				$match: {
+					...getVisibilityFilter(req),
 					chapters: { $exists: true, $ne: [] },
 					status: { $in: ['ongoing', 'completed'] }
 				}
@@ -579,6 +596,7 @@ const getTrendingBooks = async (req, res) => {
 		const now = new Date();
 
 		const trendingBooks = await Book.aggregate([
+			{ $match: getVisibilityFilter(req) },
 			// Lookup chapters
 			{
 				$lookup: {
@@ -663,7 +681,8 @@ const getBookRecommendations = async (req, res) => {
 	try {
 		const userId = req.user ? req.user.id : null; // Only available for logged-in users
 
-		const recommendedBooks = await getRecommendedBooks(userId);
+		const isAdmin = req.user?.role === 'admin';
+		const recommendedBooks = await getRecommendedBooks(userId, 7, isAdmin);
 
 
 		res.status(200).json({
@@ -690,7 +709,7 @@ const getAllBooks = async (req, res) => {
 		const skip = (pageNumber - 1) * limitNumber;
 
 		// 1. Initialize query object
-		let query = {};
+		let query = { ...getVisibilityFilter(req) };
 
 		// 2. Add filter if autoUnlock is explicitly requested
 		if (autoUnlock === 'true') {
@@ -701,8 +720,8 @@ const getAllBooks = async (req, res) => {
 			.sort({ createdAt: -1 }) // Sort by creation date descending so that mean the newest books appear first
 			.skip(skip)
 			.limit(limitNumber)
-			.select('title slug description bookImage status chapters views likeCount country tags isAutoUnlockEnabled autoUnlockCount autoUnlockTime buyMeACoffeeLink'); // Select only necessary fields for listing
-		const countPromise = Book.countDocuments();
+			.select('title slug description bookImage status chapters views likeCount country tags isAutoUnlockEnabled autoUnlockCount autoUnlockTime buyMeACoffeeLink, isPublished'); // Select only necessary fields for listing
+		const countPromise = Book.countDocuments(query);
 
 		// Execute both promises in parallel to improve performance that means we are fetching the books and counting the total number of books at the same time
 		const [books, total] = await Promise.all([booksPromise, countPromise]);
@@ -777,4 +796,207 @@ const toggleAutoUnlock = async (req, res) => {
 	}
 };
 
-module.exports = { searchBooks, getBookBySlug, getChapterBySlugAndNumber, unlockChapter, getNewBooks, getLatestUpdatedBooks, getTrendingBooks, getBookRecommendations, getBookComments, getBookWithComments, getAllBooks, toggleAutoUnlock };
+// @description: Opt out of chapter update emails for a specific book
+// @route GET /api/v1/books/:bookId/unsubscribe-updates
+// @access public (Signed HMAC token)
+const unsubscribeBookUpdates = async (req, res) => {
+	try {
+		const { bookId } = req.params;
+		const { userId, token } = req.query;
+
+		if (!userId || !token) {
+			return res.status(400).send('Invalid unsubscribe link.');
+		}
+
+		const expectedToken = generateBookUnsubscribeToken(userId, bookId);
+		if (token !== expectedToken) {
+			return res.status(403).send('Invalid or tampered unsubscribe token.');
+		}
+
+		const [book, existingProgress] = await Promise.all([
+			Book.findById(bookId).select('title chapters').lean(),
+			UserNovelProgress.findOne({ user: userId, book: bookId }).select('readChapters').lean(),
+		]);
+
+		const totalChapters = book?.chapters?.length || 0;
+		const readCount = existingProgress?.readChapters?.length || 0;
+		const reached80Percent =
+			totalChapters >= 3 && readCount >= Math.ceil(totalChapters * 0.8);
+
+		// Keep >= 80% books muted so auto-subscribe won't override opt-out; cleanly remove < 80% books
+		const updateFields = reached80Percent
+			? { muteUpdateEmails: true }
+			: { isSubscribedToUpdates: false, muteUpdateEmails: false };
+
+		await UserNovelProgress.findOneAndUpdate(
+			{ user: userId, book: bookId },
+			{ $set: updateFields },
+			{ upsert: true }
+		);
+
+		const bookTitle = book ? book.title : 'this novel';
+		const frontendUrl = process.env.FRONTEND_USER_URL || 'https://novelangel.com';
+		const bookUrl = book?.slug ? `${frontendUrl}/book/${book.slug}` : frontendUrl;
+
+		res.status(200).send(`
+			<!DOCTYPE html>
+			<html lang="en">
+			<head>
+				<meta charset="utf-8">
+				<meta name="viewport" content="width=device-width, initial-scale=1">
+				<title>Unsubscribed — Novel Angel</title>
+			</head>
+			<body style="margin:0;padding:24px;min-height:100vh;background:#0A0C14;color:#A4A8BD;font-family:Helvetica,Arial,sans-serif;display:flex;align-items:center;justify-content:center;box-sizing:border-box;">
+				<div style="width:100%;max-width:460px;border:1px solid #1F2335;border-radius:10px;padding:40px 32px;text-align:left;background:#0A0C14;">
+					<div style="font-size:11px;letter-spacing:3px;text-transform:uppercase;color:#E4883E;margin-bottom:16px;">
+						NOTIFICATION PREFERENCES
+					</div>
+					<h1 style="margin:0 0 16px;font-family:Georgia,'Times New Roman',serif;font-size:30px;line-height:1.2;font-weight:normal;color:#F5F2EA;">
+						Chapter Alerts<br><span style="color:#E4883E;">Turned Off</span>
+					</h1>
+					<p style="margin:0 0 28px;font-size:15px;line-height:1.7;color:#A4A8BD;">
+						You will no longer receive new chapter email alerts for <strong style="color:#EDEAE3;">${bookTitle}</strong>. You can re-enable notifications anytime from the novel&apos;s page.
+					</p>
+					<a href="${bookUrl}" style="display:inline-block;background:#E4883E;color:#0A0C14;font-size:12px;font-weight:bold;letter-spacing:2px;text-transform:uppercase;text-decoration:none;padding:14px 28px;border-radius:6px;">
+						BACK TO NOVEL
+					</a>
+				</div>
+			</body>
+			</html>
+		`);
+	} catch (error) {
+		res.status(500).send('Something went wrong while unsubscribing.');
+	}
+};
+
+// @description: Get the logged-in user's email notification status for a book
+// @route GET /api/v1/books/:bookId/notifications
+// @access private
+const getBookNotificationStatus = async (req, res) => {
+	try {
+		const { bookId } = req.params;
+
+		if (!mongoose.Types.ObjectId.isValid(bookId)) {
+			return res.status(400).json({ status: 'fail', message: 'Invalid book ID' });
+		}
+
+		// Admins don't receive reader chapter alerts
+		if (req.user.role !== 'user') {
+			return res.status(200).json({
+				status: 'success',
+				data: {
+					isSubscribed: false,
+					isMuted: false,
+					eligibleForAlerts: false,
+				},
+			});
+		}
+
+		const progress = await UserNovelProgress.findOne({
+			user: req.user._id,
+			book: bookId,
+		}).select('isSubscribedToUpdates muteUpdateEmails');
+
+		const isSubscribed = Boolean(progress?.isSubscribedToUpdates);
+		const isMuted = Boolean(progress?.muteUpdateEmails);
+
+		res.status(200).json({
+			status: 'success',
+			data: {
+				isSubscribed,
+				isMuted,
+				// True if actively receiving emails when new chapters drop
+				isReceivingAlerts: isSubscribed && !isMuted,
+			},
+		});
+	} catch (error) {
+		res.status(500).json({ status: 'fail', message: error.message });
+	}
+};
+
+// @description: Subscribe to or mute chapter email alerts for a specific book
+// @route PATCH /api/v1/books/:bookId/notifications
+// @access private
+const toggleBookNotifications = async (req, res) => {
+	try {
+		const { bookId } = req.params;
+		const { subscribe } = req.body; // Boolean: true = enable alerts, false = mute alerts
+
+		if (!mongoose.Types.ObjectId.isValid(bookId)) {
+			return res.status(400).json({ status: 'fail', message: 'Invalid book ID' });
+		}
+
+		if (typeof subscribe !== 'boolean') {
+			return res.status(400).json({
+				status: 'fail',
+				message: 'Request body must include "subscribe" as a boolean (true or false).',
+			});
+		}
+
+		if (req.user.role !== 'user') {
+			return res.status(403).json({
+				status: 'fail',
+				message: 'Only reader accounts can subscribe to novel alerts.',
+			});
+		}
+
+		const book = await Book.findById(bookId).select('title chapters');
+		if (!book) {
+			return res.status(404).json({ status: 'fail', message: 'Book not found' });
+		}
+
+		let updateFields;
+		let isMutedAction = false;
+
+		if (subscribe) {
+			updateFields = { isSubscribedToUpdates: true, muteUpdateEmails: false };
+		} else {
+			const existingProgress = await UserNovelProgress.findOne({
+				user: req.user._id,
+				book: bookId,
+			}).select('readChapters');
+
+			const totalChapters = book.chapters?.length || 0;
+			const readCount = existingProgress?.readChapters?.length || 0;
+			const reached80Percent =
+				totalChapters >= 3 && readCount >= Math.ceil(totalChapters * 0.8);
+
+			if (reached80Percent) {
+				// Keep in SubscribedNovels as Muted so auto-subscribe won't override their choice
+				updateFields = { muteUpdateEmails: true };
+				isMutedAction = true;
+			} else {
+				// Below 80%: cleanly unsubscribe and remove from SubscribedNovels
+				updateFields = { isSubscribedToUpdates: false, muteUpdateEmails: false };
+			}
+		}
+
+		const progress = await UserNovelProgress.findOneAndUpdate(
+			{ user: req.user._id, book: bookId },
+			{
+				$set: updateFields,
+				$setOnInsert: { lastReadAt: new Date() },
+			},
+			{ upsert: true, new: true }
+		).select('isSubscribedToUpdates muteUpdateEmails');
+
+		res.status(200).json({
+			status: 'success',
+			message: subscribe
+				? `Chapter alerts enabled for "${book.title}".`
+				: isMutedAction
+					? `Chapter alerts muted for "${book.title}".`
+					: `Unsubscribed from "${book.title}" chapter alerts.`,
+			data: {
+				isSubscribed: Boolean(progress.isSubscribedToUpdates),
+				isMuted: Boolean(progress.muteUpdateEmails),
+				isReceivingAlerts:
+					Boolean(progress.isSubscribedToUpdates) && !Boolean(progress.muteUpdateEmails),
+			},
+		});
+	} catch (error) {
+		res.status(500).json({ status: 'fail', message: error.message });
+	}
+};
+
+module.exports = { searchBooks, getBookBySlug, getChapterBySlugAndNumber, unlockChapter, getNewBooks, getLatestUpdatedBooks, getTrendingBooks, getBookRecommendations, getBookComments, getBookWithComments, getAllBooks, toggleAutoUnlock, unsubscribeBookUpdates, getBookNotificationStatus, toggleBookNotifications };
