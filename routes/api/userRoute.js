@@ -1,6 +1,7 @@
 const express = require('express');
 const multer = require('multer');
-const { registerUser, loginUser, getProfile, updateProfile, getUserBookmarks, getReadingHistory, getContinueReading, getAllCustomers, sendManualEmail } = require('../../controllers/userController');
+const { registerUser, verifyEmail, loginUser, forgotPassword,
+	resetPassword, getProfile, updateProfile, getUserBookmarks, getReadingHistory, getContinueReading, getAllCustomers, sendManualEmail, resendVerificationEmail, getSubscribedBooks } = require('../../controllers/userController');
 const { protect, admin } = require('../../middlewares/authMiddleware');
 const { generateToken } = require('../../utils/helpFunction');
 const passport = require('passport');
@@ -14,15 +15,22 @@ require('../../config/passport');  // make sure passport is initialized
 
 // Google OAuth route
 router.get(
-	"/auth/google",
-	passport.authenticate("google", { scope: ["profile", "email"] })
-);
+	"/auth/google", (req, res, next) => {
+		const ref = typeof req.query.ref === "string" ? req.query.ref : undefined;
+		passport.authenticate("google", {
+			scope: ["profile", "email"],
+			...(ref && { state: ref }),
+		})(req, res, next);
+	});
 
 
 // Google callback
 router.get(
 	"/auth/google/callback",
-	passport.authenticate("google", { session: false }),
+	passport.authenticate("google", {
+		session: false,
+		failureRedirect: `${process.env.FRONTEND_USER_URL}/login?error=google_auth_failed`,
+	}),
 	(req, res) => {
 		const token = generateToken(req.user._id);
 		// Redirect to frontend with JWT
@@ -33,6 +41,10 @@ router.get(
 // Public routes
 router.post('/register', registerUser); // Register user
 router.post('/login', loginUser);       // Login user
+router.post("/forgot-password", forgotPassword);
+router.post("/reset-password/:token", resetPassword);
+router.get('/verify-email/:token', verifyEmail); // Verify user email
+router.post('/resend-verification', protect, resendVerificationEmail);
 
 // Protected routes (requires login)
 router.get('/profile', protect, getProfile);       // Get user profile
@@ -42,6 +54,6 @@ router.get('/history', protect, getReadingHistory);    // Get a user's reading h
 router.get('/continue-reading', protect, getContinueReading);    // Get a user list of book and chapters they read last
 router.get('/customers', protect, admin, getAllCustomers);    // Get all customers (users with role 'user')
 router.post('/send-email', protect, admin, sendManualEmail); // Send manual email to a user (admin only)
-
+router.get('/subscribed-books', protect, getSubscribedBooks); // Get all books the logged-in user has subscribed to
 
 module.exports = router;
