@@ -57,10 +57,15 @@ const getBookmarkStatus = async (req, res) => {
 	const { bookId } = req.params;
 	const userId = req.user._id;
 	try {
-		const bookmark = await Bookmark.findOne({ user: userId, book: bookId });
+		const bookmark = await Bookmark.findOne({ user: userId, book: bookId }).populate({
+			path: 'book',
+			match: { isPublished: { $ne: false } },
+			select: 'title slug bookImage author status',
+		});
+
 		res.status(200).json({
 			status: "success",
-			isBookmarked: !!bookmark
+			isBookmarked: !!(bookmark && bookmark.book)
 		});
 	} catch (error) {
 		res.status(500).json({
