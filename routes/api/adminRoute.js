@@ -1,6 +1,6 @@
 const express = require('express');
 const multer = require('multer');
-const { addBook, updateBook, deleteBook, getChapter, addChapter, updateChapter, deleteChapter, getDashboardStats } = require('../../controllers/adminController');
+const { addBook, updateBook, deleteBook, getChapter, addChapter, updateChapter, deleteChapter, getDashboardStats, swapChapterNumbers } = require('../../controllers/adminController');
 const { protect, admin } = require('../../middlewares/authMiddleware');
 
 const router = express.Router();
@@ -21,6 +21,7 @@ router.get("/chapters/:chapterId", protect, admin, getChapter); // Get a single 
 router.post("/books/:bookId/chapters", protect, admin, addChapter); // Add a new chapter
 router.put('/chapters/:chapterId', protect, admin, updateChapter);  // Update a chapter
 router.delete('/books/:bookId/chapters/:chapterId', protect, admin, deleteChapter); // Delete a chapter
+router.patch('/books/:bookId/chapters/swap', protect, admin, swapChapterNumbers); // Swap chapter numbers
 
 // Dashboard statistics
 router.get('/dashboard', protect, admin, getDashboardStats); // Get dashboard stats
