@@ -30,6 +30,14 @@ const userSchema = new Schema({
 			return !this.googleId; // If there's no Google ID, password is required
 		},
 	},
+	passwordResetToken: {
+		type: String,
+		default: null,
+	},
+	passwordResetExpires: {
+		type: Date,
+		default: null,
+	},
 	googleId: {
 		type: String,
 		default: null,
@@ -45,7 +53,7 @@ const userSchema = new Schema({
 	},
 	coinBalance: {
 		type: Number,
-		default: 30, // 🎁 Give new users 30 free coins automatically
+		default: 0, // Purchased coins only; welcome gift is credited to bonusCoinBalance via ledger
 		min: 0
 	},
 	unlockedChapters: [{
@@ -68,7 +76,49 @@ const userSchema = new Schema({
 		book: { type: mongoose.Schema.Types.ObjectId, ref: 'Book' },
 		lastChapterRead: { type: mongoose.Schema.Types.ObjectId, ref: 'Chapter' },
 		createdAt: { type: Date, default: Date.now }
-	}]
+	}],
+	bonusCoinBalance: {
+		type: Number,
+		default: 0,
+		min: 0,
+	},
+	// Daily Check-In State
+	checkIn: {
+		currentStreak: { type: Number, default: 0 }, // 0 to 7
+		highestStreak: { type: Number, default: 0 },
+		lastCheckInDate: { type: String, default: null }, // "YYYY-MM-DD" in America/New_York
+	},
+	// Referral State (Phase 2 ready)
+	referralCode: {
+		type: String,
+		unique: true,
+		sparse: true,
+	},
+	referredBy: {
+		type: Schema.Types.ObjectId,
+		ref: 'User',
+		default: null,
+	},
+	isEmailVerified: {
+		type: Boolean,
+		default: false,
+	},
+	emailVerificationToken: {
+		type: String,
+		default: null,
+	},
+	emailVerificationExpires: {
+		type: Date,
+		default: null,
+	},
+	// Social Verification State (Phase 2 ready)
+	socialVerifications: {
+		discordId: { type: String, default: null },
+		discordVerified: { type: Boolean, default: false },
+		facebookClaimed: { type: Boolean, default: false },
+		instagramClaimed: { type: Boolean, default: false },
+		tiktokClaimed: { type: Boolean, default: false },
+	},
 }, { timestamps: true });
 
 
