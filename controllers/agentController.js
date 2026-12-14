@@ -3,6 +3,7 @@ const Book = require("../models/Book");
 const Chapter = require("../models/Chapter");
 const Vocab = require("../models/Vocab");
 const { translateChapter, clearVocabCache, resetModelQuotaState } = require("../services/translation.service");
+const { notifyReadersOfNewChapters } = require("../services/bookNotification.service");
 
 
 // --- NEW: Global Map to track running translations ---
@@ -155,6 +156,12 @@ const publishChapter = async (req, res) => {
 		// 5. Link to Book
 		await Book.findByIdAndUpdate(bookId, {
 			$addToSet: { chapters: newChapter._id }
+		});
+
+		// 6. Notify eligible readers (>= 80% read) in the background
+		notifyReadersOfNewChapters({
+			bookId,
+			newChapters: [newChapter],
 		});
 
 		res.status(201).json({
