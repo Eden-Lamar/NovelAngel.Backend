@@ -2,6 +2,8 @@ const axios = require('axios');
 const Flutterwave = require('flutterwave-node-v3');
 const Transaction = require('../models/Transaction');
 const User = require('../models/User');
+const { creditPurchasedCoins } = require('../services/wallet.service');
+const { processReferralFirstPurchase } = require('../services/referral.service');
 
 const flw = new Flutterwave(process.env.FLW_PUBLIC_KEY, process.env.FLW_SECRET_KEY);
 
@@ -155,20 +157,26 @@ const flutterwaveWebhook = async (req, res) => {
 
 					// Check amount/currency (on the original transaction)
 					if (Math.abs(verified.data.amount - transaction.amount) < 0.01 && verified.data.currency === transaction.currency) {
-						// Credit coins
-						const user = await User.findById(transaction.user);
-						if (!user) {
-							console.log("User not found for ID:", transaction.user);
-							// Roll back status to initiated if needed, but for simplicity, leave as processing
-							return res.status(200).end();
+						// Credit purchased coins via WalletLedger (idempotent)
+						const creditResult = await creditPurchasedCoins({
+							userId: transaction.user,
+							amount: transaction.coins,
+							source: 'PURCHASE_FLW',
+							idempotencyKey: `flw:${transaction.tx_ref}`,
+							referenceId: String(verified.data.id),
+							description: `Purchased ${transaction.coins} coins via Flutterwave`,
+						});
+
+						if (creditResult.duplicate) {
+							console.log("Duplicate Flutterwave credit skipped:", transaction.tx_ref);
+						} else {
+							console.log("After update - Purchased balance:", creditResult.purchasedBalance);
 						}
-						console.log("Before update - User coinBalance:", user.coinBalance);
-						const updatedUser = await User.findByIdAndUpdate(
-							transaction.user,
-							{ $inc: { coinBalance: transaction.coins } },
-							{ new: true }
-						);
-						console.log("After update - User coinBalance:", updatedUser.coinBalance);
+
+						await processReferralFirstPurchase({
+							buyerUserId: transaction.user,
+							txRef: transaction.tx_ref,
+						});
 
 						// Update transaction to successful
 						// Use updateOne instead of save() for final status
@@ -317,18 +325,34 @@ const bmacWebhook = async (req, res) => {
 			return res.status(200).end();
 		}
 
-		// 4. Update Balance & Transaction
-		await User.findByIdAndUpdate(user._id, { $inc: { coinBalance: coinsToAdd } });
-
-		await Transaction.create({
-			user: user._id,
-			tx_ref: `bmac-${Date.now()}`,
-			transaction_id: data.transaction_id || data.id,
-			amount: parseFloat(data.amount),
-			currency: data.currency || 'USD',
-			coins: coinsToAdd,
-			status: 'successful'
+		// 4. Update Balance via WalletLedger & Record Transaction
+		const bmacTxId = String(data.transaction_id || data.id);
+		const creditResult = await creditPurchasedCoins({
+			userId: user._id,
+			amount: coinsToAdd,
+			source: 'PURCHASE_BMAC',
+			idempotencyKey: `bmac:${bmacTxId}`,
+			referenceId: bmacTxId,
+			description: `Purchased ${coinsToAdd} coins via Buy Me a Coffee`,
 		});
+
+		if (!creditResult.duplicate) {
+			await Transaction.create({
+				user: user._id,
+				tx_ref: `bmac-${bmacTxId}`,
+				transaction_id: bmacTxId,
+				amount: parseFloat(data.amount),
+				currency: data.currency || 'USD',
+				coins: coinsToAdd,
+				status: 'successful',
+			});
+
+			await processReferralFirstPurchase({
+				buyerUserId: user._id,
+				txRef: `bmac-${bmacTxId}`,
+			});
+		}
+
 
 		console.log(`Successfully credited ${coinsToAdd} coins to ${user.email}`);
 		res.status(200).end();
