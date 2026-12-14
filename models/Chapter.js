@@ -64,9 +64,9 @@ const chapterSchema = new Schema({
 	},
 
 	scheduledReleaseDate: {
-    type: Date,
-    default: null, // Null means it is either completely locked, completely free, or relying on the Book's batch unlock
-  },
+		type: Date,
+		default: null, // Null means it is either completely locked, completely free, or relying on the Book's batch unlock
+	},
 
 	releasedAt: {
 		type: Date,
@@ -89,5 +89,8 @@ chapterSchema.pre('save', function (next) {
 	}
 	next();
 });
+
+// Index to ensure unique chapter numbers within a book
+chapterSchema.index({ book: 1, chapterNo: 1 }, { unique: true });
 
 module.exports = mongoose.model('Chapter', chapterSchema);
