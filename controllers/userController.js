@@ -1,10 +1,26 @@
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const User = require('../models/User');
 const Bookmark = require('../models/Bookmark');
+const Book = require('../models/Book');
 const { registerValidation, loginValidation } = require("../utils/validate");
 const { generateToken } = require("../utils/helpFunction")
 const { uploadImage, deleteImage } = require("../utils/s3")
 const { sendEmail } = require('../utils/emailService');
+const { creditBonusCoins, getActiveBonusWalletSummary } = require('../services/wallet.service');
+const {
+	generateUniqueReferralCode,
+	attributeReferralOnSignup,
+	processReferralEmailVerified,
+} = require('../services/referral.service');
+const UserNovelProgress = require("../models/UserNovelProgress");
+
+const escapeHtml = (str = '') =>
+	String(str)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;');
 
 // @description: Register Users 
 // @route POST /api/v1/user/register
@@ -35,36 +51,207 @@ const registerUser = async (req, res) => {
 		// Hash password
 		const hashedPassword = await bcrypt.hash(password, 10);
 		const formattedUsername = username.replaceAll(" ", "_");
+
+		const referralCodeInput = req.body.referralCode;
+		const ownReferralCode = await generateUniqueReferralCode();
+		const rawVerifyToken = crypto.randomBytes(32).toString('hex');
+		const hashedVerifyToken = crypto.createHash('sha256').update(rawVerifyToken).digest('hex');
+
 		// Create user
 		const user = await User.create({
 			username: formattedUsername,
 			email,
 			password: hashedPassword,
-			role
+			role,
+			referralCode: ownReferralCode,
+			isEmailVerified: false,
+			emailVerificationToken: hashedVerifyToken,
+			emailVerificationExpires: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours
 		});
 
-		const { password: _, ...rest } = user._doc; // Exclude password from the response
+		// Process referral attribution if a referral code was provided
+		const clientIp = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+		await attributeReferralOnSignup({
+			newUser: user,
+			referralCode: referralCodeInput,
+			signupIp: clientIp,
+		});
+
+		// Credit 30 welcome bonus coins via ledger (tracks monthly expiry + reward history)
+		const welcomeCredit = await creditBonusCoins({
+			userId: user._id,
+			amount: 30,
+			source: 'WELCOME_GIFT',
+			idempotencyKey: `welcome:${user._id}`,
+			description: 'Welcome gift: 30 bonus coins',
+		});
+
+		const { password: _, emailVerificationToken: __, emailVerificationExpires: ___, ...rest } = user._doc; // Exclude password from the response
+		rest.bonusCoinBalance = welcomeCredit.bonusBalance ?? 30;
+
+		const verifyUrl = `${process.env.FRONTEND_USER_URL}/verify-email?token=${rawVerifyToken}`;
 
 		// 🔥 Send Automatic Welcome Email (Fire and forget, don't await so it doesn't block the response)
-		sendEmail({
+		const emailResult = await sendEmail({
 			to: user.email,
-			subject: "Welcome to our app! 🎉",
-			title: "Welcome Aboard!",
-			body: `<p>Hi ${user.username},</p>
-							<p>We're thrilled to have you here. As a special welcome gift, we've automatically credited your account with <b>30 free coins</b> to start unlocking chapters immediately!</p>`,
-			ctaText: "Start Reading",
-			ctaUrl: `${process.env.FRONTEND_USER_URL}/explore`
+			subject: "Welcome to Novel Angel - Verify your email 🎉",
+			preheader: "Your 30 welcome bonus coins are waiting. Verify your email to begin.",
+			topLabel: "Welcome",
+			eyebrow: "ACCOUNT CREATED",
+			title: `Welcome to<br><span style="color:#E4883E;">Novel Angel</span>`,
+			body: `<p style="margin:0 0 14px;">Hi <strong style="color:#F5F2EA;">${escapeHtml(user.username)}</strong>,</p>
+							<p style="margin:0 0 14px;">We’re thrilled to have you join our community of readers. As a welcome gift, <strong style="color:#E4883E;">30 Bonus Coins</strong> have been added to your account so you can start unlocking chapters right away.</p>
+							<p style="margin:0;">Please confirm your email address below to activate your account.</p>
+							<p>Link Expires in 24 hours</p>
+							`,
+			ctaText: "VERIFY EMAIL ADDRESS",
+			ctaUrl: verifyUrl,
+			showFeatures: true,
+			footnote: "If you didn’t create a Novel Angel account, you can safely ignore this email.",
 		});
+
+		if (!emailResult.success) {
+			return res.status(201).json({
+				status: 'success',
+				message: 'Account created, but the verification email could not be sent. Please resend it.',
+				data: rest,
+				emailSent: false,
+			});
+		}
 
 		res.status(201).json({
 			status: "success",
+			message: 'Account created and verification email sent.',
 			data: rest,
+			emailSent: true,
 		});
 	} catch (error) {
 		res.status(400).json({
 			status: "fail",
 			error: error.message,
 		});
+	}
+};
+
+
+// Short-lived cache (60s) so duplicate React StrictMode / browser requests still get 200 OK
+const recentlyVerifiedTokens = new Map();
+
+// @description: Verify user email address & release referral registration rewards
+// @route GET /api/v1/user/verify-email/:token
+// @access public
+const verifyEmail = async (req, res) => {
+	try {
+		const hashedToken = crypto
+			.createHash('sha256')
+			.update(req.params.token)
+			.digest('hex');
+
+		// 1. If this exact token was verified within the last 60 seconds, return success
+		if (recentlyVerifiedTokens.has(hashedToken)) {
+			return res.status(200).json({
+				status: 'success',
+				message: 'Email verified successfully!',
+			});
+		}
+
+		// 2. Atomically claim and clear the token so concurrent requests don't collide
+		const user = await User.findOneAndUpdate(
+			{
+				emailVerificationToken: hashedToken,
+				emailVerificationExpires: { $gt: new Date() },
+			},
+			{
+				$set: {
+					isEmailVerified: true,
+					emailVerificationToken: null,
+					emailVerificationExpires: null,
+				},
+			},
+			{ new: true }
+		);
+
+		if (!user) {
+			return res.status(400).json({
+				status: 'fail',
+				message: 'Verification link is invalid or has expired.',
+			});
+		}
+
+		// Cache token for 60s against immediate duplicate requests
+		recentlyVerifiedTokens.set(hashedToken, Date.now());
+		setTimeout(() => recentlyVerifiedTokens.delete(hashedToken), 60 * 1000).unref();
+
+		// Release 20 + 20 referral bonus coins if this user was referred
+		await processReferralEmailVerified(user._id);
+
+		res.status(200).json({
+			status: 'success',
+			message: 'Email verified successfully!',
+		});
+	} catch (error) {
+		res.status(500).json({ status: 'fail', message: error.message });
+	}
+};
+
+// @description: Resend email verification link to logged-in unverified user
+// @route POST /api/v1/user/resend-verification
+// @access private
+const resendVerificationEmail = async (req, res) => {
+	try {
+		const user = await User.findById(req.user._id);
+		if (!user) {
+			return res.status(404).json({ status: 'fail', message: 'User not found' });
+		}
+
+		if (user.isEmailVerified) {
+			return res.status(400).json({
+				status: 'fail',
+				message: 'Email is already verified.',
+			});
+		}
+
+		const rawVerifyToken = crypto.randomBytes(32).toString('hex');
+		const hashedVerifyToken = crypto
+			.createHash('sha256')
+			.update(rawVerifyToken)
+			.digest('hex');
+
+		user.emailVerificationToken = hashedVerifyToken;
+		user.emailVerificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+		await user.save();
+
+		const verifyUrl = `${process.env.FRONTEND_USER_URL}/verify-email?token=${rawVerifyToken}`;
+
+		const emailResult = await sendEmail({
+			to: user.email,
+			subject: "Verify Your Novel Angel Email",
+			preheader: "Confirm your email address to activate your Novel Angel account.",
+			topLabel: "Verification",
+			eyebrow: "ACTION REQUIRED",
+			title: `Verify Your<br><span style="color:#E4883E;">Email Address</span>`,
+			body: `<p style="margin:0 0 14px;">Hi <strong style="color:#F5F2EA;">${escapeHtml(user.username)}</strong>,</p>
+							<p style="margin:0;">Click the button below to confirm your email address and finish setting up your Novel Angel account.</p>
+							<p>Link expires in 24 hours.</p>`,
+			ctaText: "VERIFY EMAIL ADDRESS",
+			ctaUrl: verifyUrl,
+			showFeatures: false,
+			footnote: "If you didn’t request a new verification link, you can safely ignore this email.",
+		});
+
+		if (!emailResult.success) {
+			return res.status(502).json({
+				status: 'fail',
+				message: 'Unable to send verification email right now. Please try again shortly.',
+			});
+		}
+
+		res.status(200).json({
+			status: 'success',
+			message: 'Verification email sent. Please check your inbox.',
+		});
+	} catch (error) {
+		res.status(500).json({ status: 'fail', message: error.message });
 	}
 };
 
@@ -127,6 +314,168 @@ const loginUser = async (req, res) => {
 	}
 };
 
+// @description: Send password reset email
+// @route POST /api/v1/user/forgot-password
+// @access public
+const forgotPassword = async (req, res) => {
+	try {
+		const { email } = req.body;
+
+		if (!email || typeof email !== "string") {
+			return res.status(400).json({
+				status: "fail",
+				message: "Please provide your email address.",
+			});
+		}
+
+		const normalizedEmail = email.trim().toLowerCase();
+		const user = await User.findOne({ email: normalizedEmail });
+
+		// Always return 200 to prevent email enumeration attacks
+		const genericResponse = {
+			status: "success",
+			message: "If an account exists with that email, a password reset link has been sent.",
+		};
+
+		if (!user) {
+			return res.status(200).json(genericResponse);
+		}
+
+		// Generate raw token for email link and SHA-256 hash for DB storage
+		const resetToken = crypto.randomBytes(32).toString("hex");
+		const hashedToken = crypto
+			.createHash("sha256")
+			.update(resetToken)
+			.digest("hex");
+
+		user.passwordResetToken = hashedToken;
+		user.passwordResetExpires = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+		await user.save({ validateBeforeSave: false });
+
+		const frontendUrl = process.env.FRONTEND_USER_URL || "https://novelangel.com";
+		const resetUrl = `${frontendUrl}/reset-password?token=${resetToken}`;
+
+		const emailResult = await sendEmail({
+			to: user.email,
+			subject: "Reset Your Novel Angel Password",
+			preheader: "Use this link to reset your password. Valid for 1 hour.",
+			topLabel: "Security",
+			eyebrow: "PASSWORD RESET",
+			title: `Reset Your<br><span style="color:#E4883E;">Password</span>`,
+			body: `<p style="margin:0 0 14px;">Hi <strong style="color:#F5F2EA;">${escapeHtml(user.username)}</strong>,</p>
+							<p style="margin:0 0 14px;">We received a request to reset the password for your Novel Angel account.</p>
+							<p style="margin:0;">Click the button below to choose a new password. For your security, this link expires in <strong style="color:#E4883E;">1 hour</strong>.</p>`,
+			details: [
+				{ label: "Account", value: escapeHtml(user.email) },
+				{ label: "Link Expires", value: "1 Hour" },
+			],
+			ctaText: "RESET PASSWORD",
+			ctaUrl: resetUrl,
+			showFeatures: false,
+			footnote: "If you didn’t request a password reset, you can safely ignore this email—your password will remain unchanged.",
+		});
+
+		if (!emailResult.success) {
+			// Roll back token if SMTP delivery failed
+			user.passwordResetToken = null;
+			user.passwordResetExpires = null;
+			await user.save({ validateBeforeSave: false });
+
+			return res.status(500).json({
+				status: "fail",
+				message: "Unable to send reset email right now. Please try again later.",
+			});
+		}
+
+		res.status(200).json(genericResponse);
+	} catch (error) {
+		res.status(500).json({ status: "fail", message: error.message });
+	}
+};
+
+// @description: Reset password using valid reset token
+// @route POST /api/v1/user/reset-password/:token
+// @access public
+const resetPassword = async (req, res) => {
+	try {
+		const { token } = req.params;
+		const { password, confirmPassword } = req.body;
+
+		if (!token) {
+			return res.status(400).json({
+				status: "fail",
+				message: "Reset token is missing.",
+			});
+		}
+
+		if (!password || password.length < 6) {
+			return res.status(400).json({
+				status: "fail",
+				message: "Password must be at least 6 characters long.",
+			});
+		}
+
+		if (confirmPassword !== undefined && password !== confirmPassword) {
+			return res.status(400).json({
+				status: "fail",
+				message: "Passwords do not match.",
+			});
+		}
+
+		const hashedToken = crypto
+			.createHash("sha256")
+			.update(token)
+			.digest("hex");
+
+		const user = await User.findOne({
+			passwordResetToken: hashedToken,
+			passwordResetExpires: { $gt: new Date() },
+		});
+
+		if (!user) {
+			return res.status(400).json({
+				status: "fail",
+				message: "Password reset link is invalid or has expired.",
+			});
+		}
+
+		const salt = await bcrypt.genSalt(10);
+		user.password = await bcrypt.hash(password, salt);
+		user.passwordResetToken = null;
+		user.passwordResetExpires = null;
+		user.isEmailVerified = true; // Proves mailbox ownership
+		await user.save();
+
+		// Send security confirmation email (non-blocking)
+		const frontendUrl = process.env.FRONTEND_USER_URL || "https://novelangel.com";
+		sendEmail({
+			to: user.email,
+			subject: "Your Novel Angel Password Was Changed",
+			preheader: "Security notice: your Novel Angel password was just updated.",
+			topLabel: "Security",
+			eyebrow: "PASSWORD UPDATED",
+			title: `Password<br><span style="color:#E4883E;">Changed</span>`,
+			body: `<p style="margin:0 0 14px;">Hi <strong style="color:#F5F2EA;">${escapeHtml(user.username)}</strong>,</p>
+						<p style="margin:0;">This is a confirmation that the password for your Novel Angel account was just updated. You can now sign in with your new password.</p>`,
+			details: [
+				{ label: "Account", value: escapeHtml(user.email) },
+				{ label: "Status", value: "Updated" },
+			],
+			ctaText: "SIGN IN NOW",
+			ctaUrl: `${frontendUrl}/login`,
+			showFeatures: false,
+			footnote: "If you did not make this change, please contact support immediately.",
+		}).catch((err) => console.error("Password changed confirmation email error:", err));
+
+		res.status(200).json({
+			status: "success",
+			message: "Password reset successful! You can now log in with your new password.",
+		});
+	} catch (error) {
+		res.status(500).json({ status: "fail", message: error.message });
+	}
+};
+
 // @description: Get a User Profile
 // @route GET /api/v1/user/profile
 // @access private
@@ -134,7 +483,10 @@ const loginUser = async (req, res) => {
 const getProfile = async (req, res) => {
 	try {
 		// Find the user by id
-		const user = await User.findById(req.user._id).select("-password"); // Exclude the password from the returned data
+		const [user, bonusSummary] = await Promise.all([
+			User.findById(req.user._id).select("-password -emailVerificationToken -emailVerificationExpires"),
+			getActiveBonusWalletSummary(req.user._id),
+		]); // Exclude the password, emailVerificationToken, and emailVerificationExpires from the returned data
 
 		if (!user) {
 			return res.status(404).json({
@@ -143,10 +495,45 @@ const getProfile = async (req, res) => {
 			});
 		}
 
+		// Sync stale cached bonusCoinBalance if an expired batch hasn't been swept yet
+		if (user.bonusCoinBalance !== bonusSummary.trueBonusBalance) {
+			user.bonusCoinBalance = bonusSummary.trueBonusBalance;
+			await User.updateOne(
+				{ _id: user._id },
+				{ $set: { bonusCoinBalance: bonusSummary.trueBonusBalance } }
+			);
+		}
+
+		const publishedBookIds = new Set(
+			(await Book.distinct('_id', { isPublished: { $ne: false } })).map((id) =>
+				id.toString()
+			)
+		);
+
+		const userObj = user.toObject();
+
+		if (user.role !== 'admin' && Array.isArray(userObj.readingHistory)) {
+			const publishedBookIds = new Set(
+				(await Book.distinct('_id', { isPublished: { $ne: false } })).map((id) =>
+					id.toString()
+				)
+			);
+
+			userObj.readingHistory = userObj.readingHistory.filter(
+				(entry) => entry.book && publishedBookIds.has(entry.book.toString())
+			);
+		}
+
 		res.status(200).json({
 			status: "success",
-			data: user
-		})
+			data: {
+				...userObj, // <-- Use userObj here instead of user.toObject()
+				expiryNotice: {
+					expiringAmount: bonusSummary.expiringAmount,
+					expiresAt: bonusSummary.expiresAt,
+				},
+			},
+		});
 
 	} catch (error) {
 		res.status(500).json({
@@ -234,32 +621,43 @@ const getUserBookmarks = async (req, res) => {
 		// Calculate the number of documents to skip
 		const skip = (pageNumber - 1) * limitNumber;
 
-		// Fetch the bookmarks for the user, and populate the book details
-		const bookmarksPromise = await Bookmark.find({ user: userId })
-			.populate('book', 'title bookImage slug') // Populate book title, author, and creation date
-			.skip(skip)
-			.limit(limitNumber)
-			.exec();
+		// Only count and paginate bookmarks for publicly visible books
+		const publishedBookIds = await Book.distinct('_id', {
+			isPublished: { $ne: false },
+		});
 
-		// Get the total count of bookmarks for pagination metadata
-		const countPromise = Bookmark.countDocuments({ user: userId });
+		const bookmarkFilter = {
+			user: userId,
+			book: { $in: publishedBookIds },
+		};
 
-		// Resolve both promises in parallel
-		const [bookmarks, total] = await Promise.all([bookmarksPromise, countPromise]);
+		const [bookmarks, total] = await Promise.all([
+			Bookmark.find(bookmarkFilter)
+				.populate({
+					path: 'book',
+					select: 'title slug bookImage',
+				})
+				.skip(skip)
+				.limit(limitNumber)
+				.lean(),
+			Bookmark.countDocuments(bookmarkFilter),
+		]);
 
-		// Calculate total pages
+		const visibleBooks = bookmarks
+			.map((bookmark) => bookmark.book)
+			.filter(Boolean);
+
 		const totalPages = Math.ceil(total / limitNumber);
 
-		// Send the response with the list of bookmarked books
 		res.status(200).json({
 			status: 'success',
-			results: bookmarks.length,
-			data: bookmarks.map(bookmark => bookmark.book), // Return only the book details
+			results: visibleBooks.length,
+			data: visibleBooks,
 			pagination: {
-				total, // Total number of bookmarks
-				currentPage: pageNumber, // Current page number
-				totalPages // Total number of pages
-			}
+				total, // total number of bookmarks for this user (only counting visible books)
+				currentPage: pageNumber, // current page number
+				totalPages, // total number of pages based on the limit
+			},
 		});
 	} catch (error) {
 		res.status(500).json({
@@ -278,8 +676,15 @@ const getReadingHistory = async (req, res) => {
 
 		// Find the user and populate the readingHistory field with book and chapter details
 		const user = await User.findById(userId)
-			.populate('readingHistory.book', 'title author bookImage')
-			.populate('readingHistory.lastChapterRead', 'chapterNo title');
+			.populate({
+				path: 'readingHistory.book',
+				match: { isPublished: { $ne: false } }, // <-- Hides admin-only books
+				select: 'title slug bookImage author status category chapters',
+			})
+			.populate({
+				path: 'readingHistory.lastChapterRead',
+				select: 'title chapterNo',
+			});
 
 		if (!user) {
 			return res.status(404).json({
@@ -288,10 +693,15 @@ const getReadingHistory = async (req, res) => {
 			});
 		}
 
+		// Remove entries where book populated as null (either deleted or isPublished: false)
+		const visibleReadingHistory = (user.readingHistory || []).filter(
+			(entry) => entry.book !== null
+		);
+
 		res.status(200).json({
 			status: 'success',
-			results: user.readingHistory.length,
-			data: user.readingHistory
+			results: visibleReadingHistory.length,
+			data: visibleReadingHistory
 		});
 	} catch (error) {
 		res.status(500).json({
@@ -312,6 +722,7 @@ const getContinueReading = async (req, res) => {
 		const user = await User.findById(userId)
 			.populate({
 				path: "readingHistory.book",
+				match: { isPublished: { $ne: false } }, // <-- Hides admin-only books
 				select: "title bookImage slug chapters", // fetch these fields
 			})
 			.populate({
@@ -328,9 +739,14 @@ const getContinueReading = async (req, res) => {
 			});
 		}
 
+		// Remove entries where book populated as null (either deleted or isPublished: false)
+		const visibleReadingHistory = (user.readingHistory || []).filter(
+			(entry) => entry.book !== null
+		);
+
 		// Deduplicate — keep latest chapter per book
 		const seenBooks = new Set();
-		const uniqueHistory = user.readingHistory.filter(entry => {
+		const uniqueHistory = visibleReadingHistory.filter(entry => {
 			const bookId = entry.book?._id?.toString();
 			if (!bookId || seenBooks.has(bookId)) return false;
 			seenBooks.add(bookId);
@@ -381,7 +797,7 @@ const getAllCustomers = async (req, res) => {
 		const query = { role: 'user' };
 
 		const customersPromise = User.find(query)
-			.select('username email avatar createdAt coinBalance unlockedChapters role')
+			.select('username email avatar createdAt coinBalance bonusCoinBalance isEmailVerified unlockedChapters role')
 			.sort({ createdAt: -1 })
 			.skip(skip)
 			.limit(limitNumber);
@@ -411,52 +827,180 @@ const getAllCustomers = async (req, res) => {
 };
 
 
-// 2. Add this NEW function for Manual/Admin emails
+
 // @description: Send Manual Email to Users
 // @route POST /api/v1/user/send-email
 // @access private (Admin only)
 const sendManualEmail = async (req, res) => {
 	try {
-		const { targetEmail, subject, title, body, ctaText, ctaUrl } = req.body;
+		const {
+			targetEmail,
+			subject,
+			preheader,
+			topLabel,
+			eyebrow,
+			title,
+			body,
+			details,
+			ctaText,
+			ctaUrl,
+			showFeatures,
+			footnote,
+		} = req.body;
+
+		if (!subject || !title || !body) {
+			return res.status(400).json({
+				status: "fail",
+				message: "Subject, title, and body are required.",
+			});
+		}
 
 		let recipients = [];
 
 		// If targetEmail is "all", fetch all normal users. Otherwise, send to the specific email.
 		if (targetEmail === 'all') {
-			const users = await User.find({ role: 'user' }).select('email');
-			recipients = users.map(u => u.email);
-		} else {
-			recipients = [targetEmail];
+			const users = await User.find({ role: 'user' }).select('email').lean();;
+			recipients = users.map((u) => u.email).filter(Boolean);
+		} else if (targetEmail) {
+			recipients = [targetEmail.trim()];
 		}
 
 		if (recipients.length === 0) {
 			return res.status(404).json({ status: "fail", message: "No users found to email." });
 		}
 
-		// Send emails (using Promise.all for parallel sending)
-		const emailPromises = recipients.map(email =>
-			sendEmail({ to: email, subject, title, body, ctaText, ctaUrl })
-		);
 
-		await Promise.all(emailPromises);
+
+		// Wrap plain-text newlines into <p> tags if admin didn't pass raw HTML tags
+		const hasHtmlTags = /<[a-z][\s\S]*>/i.test(body);
+		const formattedBody = hasHtmlTags
+			? body
+			: body
+				.split(/\n{2,}/)
+				.map((para) => `<p style="margin:0 0 14px;">${para.replace(/\n/g, "<br>")}</p>`)
+				.join("");
+
+		const BATCH_SIZE = 15;
+		let sentCount = 0;
+
+		for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+			const chunk = recipients.slice(i, i + BATCH_SIZE);
+
+			const results = await Promise.all(
+				chunk.map((email) =>
+					sendEmail({
+						to: email,
+						subject,
+						preheader: preheader || subject,
+						topLabel: topLabel || "Announcement",
+						eyebrow: eyebrow || "NOVEL ANGEL UPDATE",
+						title,
+						body: formattedBody,
+						details: Array.isArray(details) ? details : [],
+						ctaText,
+						ctaUrl,
+						showFeatures: Boolean(showFeatures),
+						footnote:
+							footnote !== undefined
+								? footnote
+								: "You’re receiving this message as a registered reader on Novel Angel.",
+					})
+				)
+			);
+
+			sentCount += results.filter((r) => r?.success).length;
+
+			if (i + BATCH_SIZE < recipients.length) {
+				await new Promise((resolve) => setTimeout(resolve, 500));
+			}
+		}
 
 		res.status(200).json({
 			status: "success",
-			message: `Email successfully sent to ${recipients.length} user(s).`
+			message: `Email successfully sent to ${sentCount} of ${recipients.length} user(s).`,
 		});
 	} catch (error) {
 		res.status(500).json({ status: "fail", error: error.message });
 	}
 };
 
+// @description: Get all books the logged-in reader has subscribed to (active or muted)
+// @route GET /api/v1/user/subscribed-books
+// @access private
+const getSubscribedBooks = async (req, res) => {
+	try {
+		if (req.user.role !== "user") {
+			return res.status(200).json({
+				status: "success",
+				data: [],
+			});
+		}
+
+		// Fetch records where the user either opted in / hit 80% OR explicitly muted alerts
+		const progressList = await UserNovelProgress.find({
+			user: req.user._id,
+			$or: [{ isSubscribedToUpdates: true }, { muteUpdateEmails: true }],
+		})
+			.populate({
+				path: "book",
+				match: { isPublished: { $ne: false } }, // Exclude admin-only books
+				select: "title slug bookImage author status chapters",
+			})
+			.sort({ updatedAt: -1 })
+			.lean();
+
+		// Filter out entries where the book is null (deleted or unpublished)
+		const visibleSubscriptions = progressList.filter((p) => p.book !== null);
+
+		// Filter out deleted books and format clean payload
+		const formattedBooks = visibleSubscriptions
+			.filter((item) => item.book)
+			.map((item) => {
+				const totalChapters = item.book.chapters?.length || 0;
+				const readCount = item.readChapters?.length || 0;
+				const isReceivingAlerts =
+					Boolean(item.isSubscribedToUpdates) && !Boolean(item.muteUpdateEmails);
+
+				return {
+					bookId: item.book._id,
+					title: item.book.title,
+					slug: item.book.slug,
+					bookImage: item.book.bookImage,
+					author: item.book.author,
+					status: item.book.status,
+					totalChapters,
+					readCount,
+					isSubscribed: Boolean(item.isSubscribedToUpdates),
+					isMuted: Boolean(item.muteUpdateEmails),
+					isReceivingAlerts,
+				};
+			});
+
+		res.status(200).json({
+			status: "success",
+			data: formattedBooks,
+		});
+	} catch (error) {
+		res.status(500).json({
+			status: "fail",
+			message: error.message,
+		});
+	}
+};
+
 module.exports = {
 	registerUser,
+	verifyEmail,
+	resendVerificationEmail,
 	loginUser,
+	forgotPassword,
+	resetPassword,
 	getProfile,
 	updateProfile,
 	getUserBookmarks,
 	getReadingHistory,
 	getContinueReading,
 	getAllCustomers,
-	sendManualEmail
+	sendManualEmail,
+	getSubscribedBooks
 };
