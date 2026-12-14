@@ -1,8 +1,9 @@
 const Book = require('../models/Book');
 const User = require('../models/User');
 
-async function getRecommendedBooks(userId = null, limit = 7) {
+async function getRecommendedBooks(userId = null, limit = 7, isAdmin = false) {
 	let recommendations = [];
+	const visibilityFilter = isAdmin ? {} : { isPublished: { $ne: false } };
 
 	if (userId) {
 		// Registered user: Use personalized recommendations
@@ -22,7 +23,11 @@ async function getRecommendedBooks(userId = null, limit = 7) {
 		});
 
 		// Build a query based on user's preferences
-		const baseQuery = { _id: { $nin: Array.from(readBookIds) } }; // Exclude already read books
+		const baseQuery = {
+			...visibilityFilter,
+			_id: { $nin: Array.from(readBookIds) }, // Exclude already read books
+		};
+
 		const preferenceQuery = {
 			...baseQuery,
 			$or: [
@@ -54,9 +59,9 @@ async function getRecommendedBooks(userId = null, limit = 7) {
 
 		// Guest user: Use a mix of popular, recent, and random books
 		const [popularBooks, recentBooks, randomBooks] = await Promise.all([
-			Book.find().sort({ views: -1, likeCount: -1 }).limit(popularLimit),
-			Book.find().sort({ createdAt: -1 }).limit(recentLimit),
-			Book.aggregate([{ $sample: { size: randomLimit } }])
+			Book.find(visibilityFilter).sort({ views: -1, likeCount: -1 }).limit(popularLimit),
+			Book.find(visibilityFilter).sort({ createdAt: -1 }).limit(recentLimit),
+			Book.aggregate([{ $match: visibilityFilter }, { $sample: { size: randomLimit } }])
 		]);
 
 		recommendations = [...popularBooks, ...recentBooks, ...randomBooks];
