@@ -37,20 +37,20 @@ cron.schedule(
       const todayNYString = `${year}-${month}-${day}`;
       // For Task B: Forces the NY clock face into strict UTC to bypass local machine offsets
       const nyClockFaceUTC = new Date(Date.UTC(
-            Number(year),
-            Number(month) - 1,  // JS months are 0-indexed
-            Number(day),
-            Number(hour),
-            Number(minute),
-            0, 0
-          ));
+        Number(year),
+        Number(month) - 1,  // JS months are 0-indexed
+        Number(day),
+        Number(hour),
+        Number(minute),
+        0, 0
+      ));
 
-        if (isNaN(nyClockFaceUTC.getTime())) {
-          console.error(
-            `❌ Invalid nyClockFaceUTC — raw values: year=${year} month=${month} day=${day} hour=${hour} minute=${minute}`
-          );
-          return; // skip this tick entirely; next minute retries cleanly
-        }
+      if (isNaN(nyClockFaceUTC.getTime())) {
+        console.error(
+          `❌ Invalid nyClockFaceUTC — raw values: year=${year} month=${month} day=${day} hour=${hour} minute=${minute}`
+        );
+        return; // skip this tick entirely; next minute retries cleanly
+      }
       // Start of today in the same "NY wall-clock labeled as UTC" style
       // Used for the atomic claim boundary
       const startOfTodayNYAsUTC = new Date(`${todayNYString}T00:00:00.000Z`);
@@ -61,7 +61,8 @@ cron.schedule(
 
       // 2. Find ALL books that have daily auto-unlock enabled
       const books = await Book.find({
-        isAutoUnlockEnabled: true
+        isAutoUnlockEnabled: true,
+        isPublished: { $ne: false },
       }).populate("chapters");
 
       // Calculate current total minutes since midnight New York time
@@ -135,8 +136,13 @@ cron.schedule(
       // TASK B: THE SPECIFIC SCHEDULE (Chapter-Level Schedule)
       // ====================================================================
 
+      const publishedBookIds = await Book.distinct("_id", {
+        isPublished: { $ne: false },
+      });
+
       // Find any locked chapter where the scheduled release date has arrived or passed
       const individuallyScheduledChapters = await Chapter.find({
+        book: { $in: publishedBookIds },
         isLocked: true,
         scheduledReleaseDate: {
           $ne: null, // Must have a scheduled date
