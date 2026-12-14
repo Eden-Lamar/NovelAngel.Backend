@@ -1,5 +1,6 @@
 const RSS = require('rss');
 const Chapter = require('../models/Chapter');
+const Book = require('../models/Book');
 
 // @description: Generate RSS Feed for Novel Updates/Aggregators
 // @route GET /api/v1/feed/rss
@@ -24,11 +25,17 @@ const getRSSFeed = async (req, res) => {
 			pubDate: new Date(),
 		});
 
+		// 1. Fetch IDs of all publicly visible books first
+		const publishedBookIds = await Book.distinct('_id', {
+			isPublished: { $ne: false },
+		});
+
 		// 2. Query the DB for the latest chapters
 		// . isLocked: false (only free chapters)
 		// . releasedAt: { $ne: null } (ensure it has a release date)
 		// . sort: releasedAt: -1 (Newest release first, regardless of when it was uploaded)
 		const chapters = await Chapter.find({
+			book: { $in: publishedBookIds },
 			isLocked: false,
 			releasedAt: { $ne: null }
 		})
