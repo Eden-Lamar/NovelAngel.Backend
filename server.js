@@ -8,6 +8,8 @@ const passport = require("passport");
 require("dotenv").config();
 const connectDB = require("./config/db");
 const indexRouter = require('./routes/index');
+const { flushPendingChapterNotifications } = require('./services/bookNotification.service');
+
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -83,9 +85,42 @@ app.get("/payment/callback", (req, res) => {
 connectDB().then(() => {
 	// Load cron jobs only after DB is ready
 	require("./jobs/unlockChapters"); // job auto-runs in background
+	require("./jobs/bonusExpiryJob");
+	require("./jobs/leaderboardPrizeJob");
 });
 
 // create Server
 app.listen(PORT, () => {
 	console.log(`\nServer up on port ${PORT}...\n`);
 });
+
+// Graceful Shutdown Handler (Flushes pending chapter emails before Render/Node exits)
+let isShuttingDown = false;
+const gracefulShutdown = async (signal) => {
+	if (isShuttingDown) return;
+	isShuttingDown = true;
+
+	console.log(`\n${signal} received. Flushing pending chapter notifications...`);
+
+	// Stop accepting new HTTP requests
+	server.close(async () => {
+		try {
+			await flushPendingChapterNotifications();
+			await mongoose.connection.close();
+			console.log('Clean shutdown complete.');
+			process.exit(0);
+		} catch (error) {
+			console.error('Error during shutdown:', error);
+			process.exit(1);
+		}
+	});
+
+	// Safety net: force exit after 15 seconds if anything hangs
+	setTimeout(() => {
+		console.error('Forced shutdown after timeout.');
+		process.exit(1);
+	}, 15000).unref();
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
