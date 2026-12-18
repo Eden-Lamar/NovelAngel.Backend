@@ -50,15 +50,26 @@ const getRewardsDashboard = async (req, res) => {
 		const limit = Math.min(parseInt(req.query.limit, 10) || 15, 50);
 		const skip = (page - 1) * limit;
 
-		const [user, config, bonusSummary, novelProgress, ledgerEntries, totalLedger] =
+		const progressPage = Math.max(parseInt(req.query.progressPage, 10) || 1, 1);
+		const progressLimit = Math.min(parseInt(req.query.progressLimit, 10) || 6, 30);
+		const progressSkip = (progressPage - 1) * progressLimit;
+
+		const progressFilter = {
+			user: userId,
+			'qualifiedPremiumChapters.0': { $exists: true }, // Only books with >= 1 premium chapter read
+		};
+
+		const [user, config, bonusSummary, novelProgress, totalProgress, ledgerEntries, totalLedger] =
 			await Promise.all([
 				User.findById(userId).select('coinBalance bonusCoinBalance checkIn referralCode'),
 				getRewardConfig(),
 				getActiveBonusWalletSummary(userId),
-				UserNovelProgress.find({ user: userId })
+				UserNovelProgress.find(progressFilter)
 					.populate('book', 'title slug bookImage status chapters')
 					.sort({ lastReadAt: -1 })
-					.limit(20),
+					.skip(progressSkip)
+					.limit(progressLimit),
+				UserNovelProgress.countDocuments(progressFilter),
 				WalletLedger.find({ user: userId })
 					.sort({ createdAt: -1 })
 					.skip(skip)
@@ -135,6 +146,11 @@ const getRewardsDashboard = async (req, res) => {
 					nextDayNumber: nextDayIndex + 1,
 				},
 				novelProgress: formattedNovelProgress,
+				novelProgressPagination: {
+					total: totalProgress,
+					currentPage: progressPage,
+					totalPages: Math.ceil(totalProgress / progressLimit),
+				},
 				rules: {
 					readingMilestones: config.readingMilestones,
 					novelCompletionTiers: config.novelCompletionTiers,
@@ -925,6 +941,160 @@ const getAdminRewardMetrics = async (req, res) => {
 	}
 };
 
+// @description: Get a specific user's monthly breakdown of leaderboard points & bonus coins earned
+// @route GET /api/v1/rewards/users/:userId/breakdown?month=YYYY-MM
+// @access private (Admin only)
+const getAdminUserBreakdown = async (req, res) => {
+	try {
+		const { userId } = req.params;
+		const targetMonth =
+			typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month)
+				? req.query.month
+				: getNYMonthString();
+
+		if (!mongoose.Types.ObjectId.isValid(userId)) {
+			return res.status(400).json({ status: 'fail', message: 'Invalid user ID' });
+		}
+
+		const { start: monthStart, end: monthEnd } = getMonthDateBounds(targetMonth);
+		const userObjectId = new mongoose.Types.ObjectId(userId);
+
+		const [user, leaderboardEntry, bonusBySource, bonusHistory] = await Promise.all([
+			User.findById(userId).select('username email avatar coinBalance bonusCoinBalance checkIn'),
+			LeaderboardEntry.findOne({ user: userObjectId, month: targetMonth }),
+			WalletLedger.aggregate([
+				{
+					$match: {
+						user: userObjectId,
+						walletType: 'bonus',
+						entryType: 'CREDIT',
+						createdAt: { $gte: monthStart, $lte: monthEnd },
+					},
+				},
+				{
+					$group: {
+						_id: '$source',
+						totalCoins: { $sum: '$amount' },
+						count: { $sum: 1 },
+					},
+				},
+				{ $sort: { totalCoins: -1 } },
+			]),
+			WalletLedger.find({
+				user: userObjectId,
+				walletType: 'bonus',
+				entryType: 'CREDIT',
+				createdAt: { $gte: monthStart, $lte: monthEnd },
+			})
+				.sort({ createdAt: -1 })
+				.limit(30)
+				.select('source amount description createdAt expiresAt'),
+		]);
+
+		if (!user) {
+			return res.status(404).json({ status: 'fail', message: 'User not found' });
+		}
+
+		// Estimate points breakdown from LeaderboardEntry + config if no separate event log is stored
+		const config = await getRewardConfig();
+		const ptsCfg = config.leaderboardPoints || {};
+
+		// Build a source -> count map from this user's monthly WalletLedger credits
+		const sourceCounts = bonusBySource.reduce((acc, s) => {
+			acc[s._id] = s.count;
+			return acc;
+		}, {});
+
+		// Derive exact points breakdown per activity using current RewardConfig rates
+		const chaptersReadCount = leaderboardEntry?.uniquePremiumChaptersRead || 0;
+		const novelCompletionsCount = sourceCounts.NOVEL_COMPLETION || 0;
+		const referralSignupsCount = sourceCounts.REFERRAL_REGISTER || 0;
+		const referralPurchasesCount = sourceCounts.REFERRAL_PURCHASE || 0;
+		const totalPoints = leaderboardEntry?.points || 0;
+
+		const rawBreakdown = [
+			{
+				activity: 'READ_PREMIUM_CHAPTER',
+				label: 'Read Qualified Premium Chapters',
+				count: chaptersReadCount,
+				pointsPerEvent: ptsCfg.readPremiumChapter ?? 2,
+				totalPoints: chaptersReadCount * (ptsCfg.readPremiumChapter ?? 2),
+			},
+			{
+				activity: 'COMPLETE_NOVEL',
+				label: 'Completed Novels',
+				count: novelCompletionsCount,
+				pointsPerEvent: ptsCfg.completeNovel ?? 25,
+				totalPoints: novelCompletionsCount * (ptsCfg.completeNovel ?? 25),
+			},
+			{
+				activity: 'REFERRAL_REGISTER',
+				label: 'Verified Referral Signups',
+				count: referralSignupsCount,
+				pointsPerEvent: ptsCfg.referralRegister ?? 5,
+				totalPoints: referralSignupsCount * (ptsCfg.referralRegister ?? 5),
+			},
+			{
+				activity: 'REFERRAL_FIRST_PURCHASE',
+				label: 'Referral First Purchases',
+				count: referralPurchasesCount,
+				pointsPerEvent: ptsCfg.referralFirstPurchase ?? 20,
+				totalPoints: referralPurchasesCount * (ptsCfg.referralFirstPurchase ?? 20),
+			},
+		];
+
+		// Any remaining points (e.g., 7-day check-in streaks, since check-ins don't have a separate streak-7 source in WalletLedger)
+		const accountedPoints = rawBreakdown.reduce((sum, item) => sum + item.totalPoints, 0);
+		const remainingPoints = totalPoints - accountedPoints;
+		if (remainingPoints > 0) {
+			const streakPts = ptsCfg.sevenDayStreak ?? 10;
+			rawBreakdown.push({
+				activity: 'SEVEN_DAY_STREAK',
+				label: '7-Day Check-In Streaks / Other',
+				count: remainingPoints % streakPts === 0 ? remainingPoints / streakPts : null,
+				pointsPerEvent: streakPts,
+				totalPoints: remainingPoints,
+			});
+		}
+
+		// Only return rows that actually contributed points
+		const pointsByActivity = rawBreakdown.filter((item) => item.totalPoints > 0);
+
+		res.status(200).json({
+			status: 'success',
+			data: {
+				month: targetMonth,
+				user: {
+					_id: user._id,
+					username: user.username,
+					email: user.email,
+					avatar: user.avatar,
+					purchasedCoins: user.coinBalance,
+					bonusCoins: user.bonusCoinBalance,
+					currentStreak: user.checkIn?.currentStreak || 0,
+					highestStreak: user.checkIn?.highestStreak || 0,
+				},
+				leaderboard: {
+					points: totalPoints,
+					uniquePremiumChaptersRead: chaptersReadCount,
+					pointsByActivity,
+				},
+				bonusCoins: {
+					totalEarnedInMonth: bonusBySource.reduce((sum, s) => sum + s.totalCoins, 0),
+					bySource: bonusBySource.map((s) => ({
+						source: s._id,
+						totalCoins: s.totalCoins,
+						count: s.count,
+					})),
+					recentEntries: bonusHistory,
+				},
+			},
+		});
+	} catch (error) {
+		res.status(500).json({ status: 'fail', message: error.message });
+	}
+};
+
 module.exports = {
 	getRewardsDashboard,
 	claimDailyCheckIn,
@@ -934,5 +1104,6 @@ module.exports = {
 	adminAdjustUserBalance,
 	getReferralSummary,
 	getLeaderboard,
-	getAdminRewardMetrics
+	getAdminRewardMetrics,
+	getAdminUserBreakdown,
 };
