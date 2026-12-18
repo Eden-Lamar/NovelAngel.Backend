@@ -185,7 +185,7 @@ const sendEmail = async ({
 <title>${subject}</title>
 <style>
   body { margin:0; padding:0; background:${C.bg}; }
-  a { color:${C.gold}; }
+  a { color:#38BDF8; text-decoration:underline; }
   @media only screen and (max-width:620px) {
     .container { width:100% !important; }
     .px { padding-left:28px !important; padding-right:28px !important; }
