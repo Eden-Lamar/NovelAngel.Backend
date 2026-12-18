@@ -10,7 +10,8 @@ const {
 	adminAdjustUserBalance,
 	getReferralSummary,
 	getLeaderboard,
-	getAdminRewardMetrics
+	getAdminRewardMetrics,
+	getAdminUserBreakdown
 } = require('../../controllers/rewardController');
 
 
@@ -28,5 +29,6 @@ router.get('/config', protect, admin, getAdminRewardConfig);
 router.patch('/config', protect, admin, updateAdminRewardConfig);
 router.post('/adjust-balance', protect, admin, adminAdjustUserBalance);
 router.get('/metrics', protect, admin, getAdminRewardMetrics);
+router.get('/users/:userId/breakdown', protect, admin, getAdminUserBreakdown);
 
 module.exports = router;
