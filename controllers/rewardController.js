@@ -306,8 +306,7 @@ const markChapterRead = async (req, res) => {
 		}
 
 		// Qualifying premium chapter: was paid/unlocked by user (or chapterNo > book.freeChapters / coinCost > 0)
-		const isPremiumChapter =
-			hasUnlocked || (chapter.coinCost > 0 && chapter.chapterNo > (book.freeChapters || 0));
+		const isPremiumChapter = Boolean(chapter.isLocked && hasUnlocked);
 
 		// Capture existing progress so a repeated read cannot earn leaderboard points again.
 		const progressBeforeUpdate = await UserNovelProgress.findOne(
@@ -959,7 +958,7 @@ const getAdminUserBreakdown = async (req, res) => {
 		const { start: monthStart, end: monthEnd } = getMonthDateBounds(targetMonth);
 		const userObjectId = new mongoose.Types.ObjectId(userId);
 
-		const [user, leaderboardEntry, bonusBySource, bonusHistory] = await Promise.all([
+		const [user, leaderboardEntry, bonusBySource, bonusHistory, novelProgress] = await Promise.all([
 			User.findById(userId).select('username email avatar coinBalance bonusCoinBalance checkIn'),
 			LeaderboardEntry.findOne({ user: userObjectId, month: targetMonth }),
 			WalletLedger.aggregate([
@@ -989,6 +988,15 @@ const getAdminUserBreakdown = async (req, res) => {
 				.sort({ createdAt: -1 })
 				.limit(30)
 				.select('source amount description createdAt expiresAt'),
+			// Populate each book and the exact chapters recorded as read
+			UserNovelProgress.find({
+				user: userObjectId,
+				'qualifiedPremiumChapters.0': { $exists: true },
+			})
+				.populate('book', 'title slug bookImage')
+				.populate('qualifiedPremiumChapters', 'chapterNo title isLocked coinCost')
+				.sort({ lastReadAt: -1 })
+				.limit(20),
 		]);
 
 		if (!user) {
@@ -1060,6 +1068,27 @@ const getAdminUserBreakdown = async (req, res) => {
 		// Only return rows that actually contributed points
 		const pointsByActivity = rawBreakdown.filter((item) => item.totalPoints > 0);
 
+		const readingDetails = novelProgress
+			.filter((p) => p.book) // Guard against deleted books
+			.map((p) => ({
+				bookId: p.book._id,
+				title: p.book.title,
+				slug: p.book.slug,
+				bookImage: p.book.bookImage,
+				lastReadAt: p.lastReadAt,
+				chaptersCount: p.qualifiedPremiumChapters.length,
+				chapters: p.qualifiedPremiumChapters
+					.filter(Boolean)
+					.sort((a, b) => a.chapterNo - b.chapterNo)
+					.map((ch) => ({
+						_id: ch._id,
+						chapterNo: ch.chapterNo,
+						title: ch.title,
+						isLocked: ch.isLocked,
+						coinCost: ch.coinCost,
+					})),
+			}));
+
 		res.status(200).json({
 			status: 'success',
 			data: {
@@ -1079,6 +1108,7 @@ const getAdminUserBreakdown = async (req, res) => {
 					uniquePremiumChaptersRead: chaptersReadCount,
 					pointsByActivity,
 				},
+				readingDetails,
 				bonusCoins: {
 					totalEarnedInMonth: bonusBySource.reduce((sum, s) => sum + s.totalCoins, 0),
 					bySource: bonusBySource.map((s) => ({
