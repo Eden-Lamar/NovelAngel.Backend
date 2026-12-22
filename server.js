@@ -24,6 +24,7 @@ app.set("trust proxy", 1);
 // APPLICATION MIDDLEWARE
 app.use(
 	bodyParser.json({
+		limit: '10mb',
 		verify: (req, res, buf) => {
 			req.rawBody = buf.toString(); // Save raw body for webhook verification
 		},
@@ -90,7 +91,7 @@ connectDB().then(() => {
 });
 
 // create Server
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
 	console.log(`\nServer up on port ${PORT}...\n`);
 });
 
