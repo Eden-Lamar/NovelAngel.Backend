@@ -1,7 +1,7 @@
 const express = require('express');
 const multer = require('multer');
 const { registerUser, verifyEmail, loginUser, forgotPassword,
-	resetPassword, getProfile, updateProfile, getUserBookmarks, getReadingHistory, getContinueReading, getAllCustomers, sendManualEmail, resendVerificationEmail, getSubscribedBooks } = require('../../controllers/userController');
+	resetPassword, getProfile, updateProfile, getUserBookmarks, getReadingHistory, getContinueReading, getAllCustomers, sendManualEmail, resendVerificationEmail, getSubscribedBooks, getCustomerAnalytics } = require('../../controllers/userController');
 const { protect, admin } = require('../../middlewares/authMiddleware');
 const { generateToken } = require('../../utils/helpFunction');
 const passport = require('passport');
@@ -52,8 +52,9 @@ router.put('/profile', protect, upload.single('avatar'), updateProfile);    // U
 router.get('/bookmarks', protect, getUserBookmarks);    // Get the list of bookmarked books by the logged-in user
 router.get('/history', protect, getReadingHistory);    // Get a user's reading history
 router.get('/continue-reading', protect, getContinueReading);    // Get a user list of book and chapters they read last
-router.get('/customers', protect, admin, getAllCustomers);    // Get all customers (users with role 'user')
+router.get('/customers', protect, admin, getAllCustomers);    // Get all customers (users with role 'user')  (admin only)
 router.post('/send-email', protect, admin, sendManualEmail); // Send manual email to a user (admin only)
+router.get('/customers/:userId/analytics', protect, admin, getCustomerAnalytics); // Get analytics for a specific customer (admin only)
 router.get('/subscribed-books', protect, getSubscribedBooks); // Get all books the logged-in user has subscribed to
 
 module.exports = router;
