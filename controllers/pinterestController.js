@@ -5,7 +5,6 @@ const axios = require('axios'); // Ensure axios is installed
 const { OpenAI } = require('openai')
 
 const { APP_LOGO_BASE64 } = require('../utils/logoBase64'); // Import the base64 string of your logo
-
 /**
  * Sanitizes and formats LLM recap text for the Pinterest Image generator.
  * @param {string} text - The raw output from the LLM.
@@ -238,6 +237,11 @@ const postChapterToPinterest = async (req, res) => {
 				return res.status(400).json({ status: 'fail', message: 'Missing image or text data.' });
 			}
 
+			const rawBaseUrl = process.env.FRONTEND_USER_URL || '';
+			const publicBaseUrl = rawBaseUrl.includes('localhost') || !rawBaseUrl
+				? 'https://www.novelangel.com'
+				: rawBaseUrl;
+
 			const pinterestData = {
 				board_id: process.env.PINTEREST_BOARD_ID,
 				media_source: {
@@ -247,10 +251,12 @@ const postChapterToPinterest = async (req, res) => {
 				},
 				title: `${book.title} - Chapter ${chapter.chapterNo}`,
 				description: text,
-				link: `${process.env.FRONTEND_USER_URL}/book/${book.slug}/chapter/${chapter.chapterNo}`
+				link: `${publicBaseUrl}/book/${book.slug}/chapter/${chapter.chapterNo}`
 			};
 
-			const pinterestResponse = await axios.post('https://api.pinterest.com/v5/pins', pinterestData, {
+			const apiBaseUrl = process.env.PINTEREST_API_BASE_URL || 'https://api-sandbox.pinterest.com';
+
+			const pinterestResponse = await axios.post(`${apiBaseUrl}/v5/pins`, pinterestData, {
 				headers: {
 					'Authorization': `Bearer ${process.env.PINTEREST_ACCESS_TOKEN}`,
 					'Content-Type': 'application/json'
@@ -265,7 +271,7 @@ const postChapterToPinterest = async (req, res) => {
 		}
 
 	} catch (error) {
-		console.error("Pinterest Automation Error:", error);
+		console.error("Pinterest Automation Error:", error.response?.data || error.message);
 		res.status(500).json({ status: 'fail', message: error.message });
 	}
 };
