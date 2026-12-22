@@ -1,5 +1,6 @@
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const Bookmark = require('../models/Bookmark');
 const Book = require('../models/Book');
@@ -14,6 +15,9 @@ const {
 	processReferralEmailVerified,
 } = require('../services/referral.service');
 const UserNovelProgress = require("../models/UserNovelProgress");
+const Transaction = require('../models/Transaction');
+const WalletLedger = require('../models/WalletLedger');
+const Referral = require('../models/Referral');
 
 const escapeHtml = (str = '') =>
 	String(str)
@@ -859,7 +863,7 @@ const sendManualEmail = async (req, res) => {
 
 		// If targetEmail is "all", fetch all normal users. Otherwise, send to the specific email.
 		if (targetEmail === 'all') {
-			const users = await User.find({ role: 'user' }).select('email').lean();;
+			const users = await User.find({ role: 'user' }).select('email').lean();
 			recipients = users.map((u) => u.email).filter(Boolean);
 		} else if (targetEmail) {
 			recipients = [targetEmail.trim()];
@@ -988,10 +992,136 @@ const getSubscribedBooks = async (req, res) => {
 	}
 };
 
+// @description: Get detailed reading & monetization analytics for a single customer
+// @route GET /api/v1/user/customers/:userId/analytics
+// @access private (Admin only)
+const getCustomerAnalytics = async (req, res) => {
+	try {
+		const { userId } = req.params;
+		if (!mongoose.Types.ObjectId.isValid(userId)) {
+			return res.status(400).json({ status: 'fail', message: 'Invalid user ID' });
+		}
+
+		const userObjectId = new mongoose.Types.ObjectId(userId);
+
+		const [
+			user,
+			novelProgress,
+			txSummary,
+			recentTransactions,
+			referralsMade,
+			walletSummary,
+		] = await Promise.all([
+			User.findById(userId)
+				.select(
+					'username email avatar isEmailVerified coinBalance bonusCoinBalance unlockedChapters checkIn referralCode createdAt updatedAt readingHistory'
+				)
+				.populate('readingHistory.book', 'title slug bookImage'),
+			UserNovelProgress.find({ user: userObjectId })
+				.populate('book', 'title slug bookImage status')
+				.sort({ lastReadAt: -1 })
+				.limit(20),
+			Transaction.aggregate([
+				{ $match: { user: userObjectId, status: 'successful' } },
+				{
+					$group: {
+						_id: null,
+						totalSpentUSD: { $sum: '$amount' },
+						totalCoinsBought: { $sum: '$coins' },
+						purchaseCount: { $sum: 1 },
+						lastPurchaseAt: { $max: '$createdAt' },
+					},
+				},
+			]),
+			Transaction.find({ user: userObjectId })
+				.sort({ createdAt: -1 })
+				.limit(5)
+				.select('amount coins status paymentProvider createdAt'),
+			Referral.countDocuments({ referrer: userObjectId }),
+			WalletLedger.aggregate([
+				{ $match: { user: userObjectId } },
+				{
+					$group: {
+						_id: { walletType: '$walletType', entryType: '$entryType' },
+						total: { $sum: '$amount' },
+					},
+				},
+			]),
+		]);
+
+		if (!user) {
+			return res.status(404).json({ status: 'fail', message: 'Customer not found' });
+		}
+
+		const tx = txSummary[0] || {
+			totalSpentUSD: 0,
+			totalCoinsBought: 0,
+			purchaseCount: 0,
+			lastPurchaseAt: null,
+		};
+
+		// Format wallet totals
+		let bonusEarned = 0;
+		let bonusSpent = 0;
+		let purchasedSpent = 0;
+		for (const row of walletSummary) {
+			if (row._id.walletType === 'bonus' && row._id.entryType === 'CREDIT') bonusEarned = row.total;
+			if (row._id.walletType === 'bonus' && row._id.entryType === 'SPEND') bonusSpent = Math.abs(row.total);
+			if (row._id.walletType === 'purchased' && row._id.entryType === 'SPEND') purchasedSpent = Math.abs(row.total);
+		}
+
+		const booksReading = novelProgress
+			.filter((p) => p.book)
+			.map((p) => ({
+				bookId: p.book._id,
+				title: p.book.title,
+				slug: p.book.slug,
+				bookImage: p.book.bookImage,
+				status: p.book.status,
+				qualifiedPremiumChaptersCount: p.qualifiedPremiumChapters?.length || 0,
+				completionRewardClaimed: Boolean(p.completionRewardClaimed),
+				lastReadAt: p.lastReadAt,
+			}));
+
+		res.status(200).json({
+			status: 'success',
+			data: {
+				user: {
+					_id: user._id,
+					username: user.username,
+					email: user.email,
+					avatar: user.avatar,
+					isEmailVerified: user.isEmailVerified,
+					coinBalance: user.coinBalance || 0,
+					bonusCoinBalance: user.bonusCoinBalance || 0,
+					unlockedChaptersCount: user.unlockedChapters?.length || 0,
+					referralCode: user.referralCode || null,
+					currentStreak: user.checkIn?.currentStreak || 0,
+					highestStreak: user.checkIn?.highestStreak || 0,
+					lastCheckInDate: user.checkIn?.lastCheckInDate || null,
+					createdAt: user.createdAt,
+				},
+				monetization: {
+					...tx,
+					bonusEarned,
+					bonusSpent,
+					purchasedSpent,
+				},
+				referralsMade,
+				booksReading,
+				recentTransactions,
+			},
+		});
+	} catch (error) {
+		res.status(500).json({ status: 'fail', message: error.message });
+	}
+};
+
 module.exports = {
 	registerUser,
 	verifyEmail,
 	resendVerificationEmail,
+	getCustomerAnalytics,
 	loginUser,
 	forgotPassword,
 	resetPassword,
