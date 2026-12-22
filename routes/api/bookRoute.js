@@ -20,12 +20,12 @@ router.get('/books/:identifier', optionalAuthMiddleware, getBookBySlug); // Get 
 router.get('/books/:bookId/comments', optionalAuthMiddleware, getBookComments); // Get comments for a specific book by ID
 router.get('/books/:id/comments/together', optionalAuthMiddleware, getBookWithComments); // Get comments for a specific book by ID
 router.get('/books/:identifier/chapters/:chapterNo', optionalAuthMiddleware, getChapterBySlugAndNumber); // Get details of a specific chapter by ID within a specific book
-router.post('/books/:bookId/chapters/:chapterId/unlock', admin, protect, unlockChapter); // Unlock a locked chapter using coins
+router.post('/books/:bookId/chapters/:chapterId/unlock', protect, admin, unlockChapter); // Unlock a locked chapter using coins
 
 router.get('/books/', optionalAuthMiddleware, getAllBooks); // Get all books with pagination 
 
-router.patch('/books/:id/toggle-auto-unlock', admin, protect, toggleAutoUnlock);
+router.patch('/books/:id/toggle-auto-unlock', protect, admin, toggleAutoUnlock);
 
-router.post('/books/:bookId/chapters/:chapterId/pinterest', admin, protect, postChapterToPinterest); // Post a chapter recap to Pinterest
+router.post('/books/:bookId/chapters/:chapterId/pinterest', protect, admin, postChapterToPinterest); // Post a chapter recap to Pinterest
 
 module.exports = router;
