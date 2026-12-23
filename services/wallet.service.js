@@ -319,7 +319,7 @@ const spendCoinsForChapter = async ({ userId, chapter, bookTitle }) => {
     return outcome;
   } catch (err) {
     // Convert concurrent duplicate-click idempotency collisions into a clean 400
-    if (err.code === 1100 && err.keyPattern?.idempotencyKey) {
+    if (err.code === 11000 && err.keyPattern?.idempotencyKey) {
       throw Object.assign(new Error('Chapter already unlocked'), { statusCode: 400 });
     }
     throw err;
