@@ -26,6 +26,20 @@ const escapeHtml = (str = '') =>
 		.replace(/>/g, '&gt;')
 		.replace(/"/g, '&quot;');
 
+
+const PAGE_SIZE_DEFAULT = 20;
+const PAGE_SIZE_MAX = 50;
+
+// Reads ?page and ?limit safely (no NaN, no negatives, no huge limits)
+const getPageParams = (query) => {
+	const page = Math.max(parseInt(query.page, 10) || 1, 1);
+	const limit = Math.min(
+		Math.max(parseInt(query.limit, 10) || PAGE_SIZE_DEFAULT, 1),
+		PAGE_SIZE_MAX
+	);
+	return { page, limit, skip: (page - 1) * limit };
+};
+
 // @description: Register Users 
 // @route POST /api/v1/user/register
 // @access public
@@ -612,18 +626,8 @@ const updateProfile = async (req, res) => {
 // @access Private
 const getUserBookmarks = async (req, res) => {
 	try {
-		// Get the logged-in user's ID from the request
 		const userId = req.user.id;
-
-		// Extract query parameters for pagination (default to page 1 and limit 10)
-		const { page = 1, limit = 10 } = req.query;
-
-		// Convert to integers
-		const pageNumber = parseInt(page, 10);
-		const limitNumber = parseInt(limit, 10);
-
-		// Calculate the number of documents to skip
-		const skip = (pageNumber - 1) * limitNumber;
+		const { page, limit, skip } = getPageParams(req.query);
 
 		// Only count and paginate bookmarks for publicly visible books
 		const publishedBookIds = await Book.distinct('_id', {
@@ -637,12 +641,13 @@ const getUserBookmarks = async (req, res) => {
 
 		const [bookmarks, total] = await Promise.all([
 			Bookmark.find(bookmarkFilter)
+				.sort({ _id: -1 }) // newest bookmarks first, keeps pages stable
 				.populate({
 					path: 'book',
 					select: 'title slug bookImage',
 				})
 				.skip(skip)
-				.limit(limitNumber)
+				.limit(limit)
 				.lean(),
 			Bookmark.countDocuments(bookmarkFilter),
 		]);
@@ -651,22 +656,20 @@ const getUserBookmarks = async (req, res) => {
 			.map((bookmark) => bookmark.book)
 			.filter(Boolean);
 
-		const totalPages = Math.ceil(total / limitNumber);
-
 		res.status(200).json({
 			status: 'success',
 			results: visibleBooks.length,
 			data: visibleBooks,
 			pagination: {
-				total, // total number of bookmarks for this user (only counting visible books)
-				currentPage: pageNumber, // current page number
-				totalPages, // total number of pages based on the limit
+				total,
+				currentPage: page,
+				totalPages: Math.ceil(total / limit),
 			},
 		});
 	} catch (error) {
 		res.status(500).json({
 			status: 'fail',
-			message: error.message
+			message: error.message,
 		});
 	}
 };
@@ -721,17 +724,17 @@ const getReadingHistory = async (req, res) => {
 const getContinueReading = async (req, res) => {
 	try {
 		const userId = req.user._id;
+		const { page, limit, skip } = getPageParams(req.query);
 
-		// Get the user with their reading history (limit to 6 most recent)
 		const user = await User.findById(userId)
 			.populate({
 				path: "readingHistory.book",
-				match: { isPublished: { $ne: false } }, // <-- Hides admin-only books
-				select: "title bookImage slug chapters", // fetch these fields
+				match: { isPublished: { $ne: false } }, // Hides admin-only books
+				select: "title bookImage slug chapters",
 			})
 			.populate({
 				path: "readingHistory.lastChapterRead",
-				select: "title chapterNo", // fetch chapter title and number
+				select: "title chapterNo",
 			})
 			.lean();
 
@@ -740,26 +743,28 @@ const getContinueReading = async (req, res) => {
 				status: "success",
 				results: 0,
 				data: [],
+				pagination: { total: 0, currentPage: page, totalPages: 0 },
 			});
 		}
 
-		// Remove entries where book populated as null (either deleted or isPublished: false)
-		const visibleReadingHistory = (user.readingHistory || []).filter(
+		// Remove entries where the book populated as null (deleted or unpublished)
+		const visibleReadingHistory = user.readingHistory.filter(
 			(entry) => entry.book !== null
 		);
 
-		// Deduplicate — keep latest chapter per book
+		// Deduplicate: keep the first (latest) entry per book
 		const seenBooks = new Set();
-		const uniqueHistory = visibleReadingHistory.filter(entry => {
+		const uniqueHistory = visibleReadingHistory.filter((entry) => {
 			const bookId = entry.book?._id?.toString();
 			if (!bookId || seenBooks.has(bookId)) return false;
 			seenBooks.add(bookId);
 			return true;
 		});
 
-		// Format the data and limit to 10
+		const total = uniqueHistory.length;
+
 		const continueReading = uniqueHistory
-			.slice(0, 10)
+			.slice(skip, skip + limit)
 			.map((entry) => ({
 				bookId: entry.book?._id,
 				slug: entry.book?.slug,
@@ -777,6 +782,11 @@ const getContinueReading = async (req, res) => {
 			status: "success",
 			results: continueReading.length,
 			data: continueReading,
+			pagination: {
+				total,
+				currentPage: page,
+				totalPages: Math.ceil(total / limit),
+			},
 		});
 	} catch (error) {
 		console.error("Error in getContinueReading:", error);
