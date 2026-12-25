@@ -34,4 +34,6 @@ const transactionSchema = new Schema({
   } // Enum for 'initiated', 'successful', 'failed' to track the payment lifecycle.
 }, { timestamps: true });
 
+transactionSchema.index({ status: 1, updatedAt: -1 });
+
 module.exports = mongoose.model('Transaction', transactionSchema);
