@@ -33,5 +33,6 @@ const walletLedgerSchema = new Schema({
 }, { timestamps: true });
 
 walletLedgerSchema.index({ user: 1, walletType: 1, expiresAt: 1 });
+walletLedgerSchema.index({ source: 1, entryType: 1, createdAt: -1 });
 
 module.exports = mongoose.model('WalletLedger', walletLedgerSchema);
