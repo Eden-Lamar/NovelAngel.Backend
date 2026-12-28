@@ -307,8 +307,18 @@ const loginUser = async (req, res) => {
 		//   });
 		// }
 
+		// Accounts created with "Continue with Google" have no password
+		if (!user.password) {
+			return res.status(400).json({
+				status: "fail",
+				error:
+					"This account was created with Google. Use “Continue with Google” to sign in, or use Forgot password to set a password.",
+			});
+		}
+
 		// Check password
 		const isMatch = await bcrypt.compare(password, user.password);
+
 		if (!isMatch) {
 			return res.status(400).json({
 				status: "fail",
