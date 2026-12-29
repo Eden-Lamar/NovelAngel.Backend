@@ -13,13 +13,21 @@ const upload = multer({
 });
 require('../../config/passport');  // make sure passport is initialized
 
+// Sent through Google's OAuth "state" so the callback knows the sign-in started in the admin app.
+// Must match ADMIN_OAUTH_STATE in config/passport.js
+const ADMIN_OAUTH_STATE = "app:admin";
+
 // Google OAuth route
+// User app:  /auth/google?ref=REFERRALCODE (ref optional)
+// Admin app: /auth/google?app=admin
 router.get(
 	"/auth/google", (req, res, next) => {
+		const isAdminApp = req.query.app === "admin";
 		const ref = typeof req.query.ref === "string" ? req.query.ref : undefined;
+		const state = isAdminApp ? ADMIN_OAUTH_STATE : ref;
 		passport.authenticate("google", {
 			scope: ["profile", "email"],
-			...(ref && { state: ref }),
+			...(state && { state }),
 		})(req, res, next);
 	});
 
@@ -27,14 +35,22 @@ router.get(
 // Google callback
 router.get(
 	"/auth/google/callback",
-	passport.authenticate("google", {
-		session: false,
-		failureRedirect: `${process.env.FRONTEND_USER_URL}/login?error=google_auth_failed`,
-	}),
-	(req, res) => {
-		const token = generateToken(req.user._id);
-		// Redirect to frontend with JWT
-		res.redirect(`${process.env.FRONTEND_USER_URL}/login?token=${token}`);
+	(req, res, next) => {
+		const isAdminApp = req.query.state === ADMIN_OAUTH_STATE;
+		const frontendUrl = isAdminApp ? process.env.FRONTEND_URL : process.env.FRONTEND_USER_URL;
+		if (!frontendUrl) {
+			return res.status(500).send("Frontend URL is not configured on the server.");
+		}
+
+		passport.authenticate("google", { session: false }, (err, user, info) => {
+			if (err || !user) {
+				const code = info && info.code === "not_admin" ? "not_admin" : "google_auth_failed";
+				return res.redirect(`${frontendUrl}/login?error=${code}`);
+			}
+			const token = generateToken(user._id);
+			// Redirect to frontend with JWT
+			res.redirect(`${frontendUrl}/login?token=${token}`);
+		})(req, res, next);
 	}
 );
 
