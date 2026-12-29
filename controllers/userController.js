@@ -54,7 +54,16 @@ const registerUser = async (req, res) => {
 		});
 	}
 
-	const { username, email, password, role } = req.body;
+	const { username, email, password, role, adminCode } = req.body;
+
+	// Everyone becomes a "user" unless they supply the correct admin code
+	let finalRole = "user";
+	if (role === "admin") {
+		if (!process.env.ADMIN_SIGNUP_CODE || adminCode !== process.env.ADMIN_SIGNUP_CODE) {
+			return res.status(403).json({ status: "fail", error: "Invalid admin access code." });
+		}
+		finalRole = "admin";
+	}
 
 	try {
 		// Check if user already exists
@@ -80,7 +89,7 @@ const registerUser = async (req, res) => {
 			username: formattedUsername,
 			email,
 			password: hashedPassword,
-			role,
+			role: finalRole,
 			referralCode: ownReferralCode,
 			isEmailVerified: false,
 			emailVerificationToken: hashedVerifyToken,
@@ -347,7 +356,8 @@ const loginUser = async (req, res) => {
 // @access public
 const forgotPassword = async (req, res) => {
 	try {
-		const { email } = req.body;
+		const { email, app } = req.body;
+		const isAdminApp = app === "admin";
 
 		if (!email || typeof email !== "string") {
 			return res.status(400).json({
@@ -369,6 +379,10 @@ const forgotPassword = async (req, res) => {
 			return res.status(200).json(genericResponse);
 		}
 
+		if (isAdminApp && user.role !== "admin") {
+			return res.status(200).json(genericResponse); // admin links only go to admins
+		}
+
 		// Generate raw token for email link and SHA-256 hash for DB storage
 		const resetToken = crypto.randomBytes(32).toString("hex");
 		const hashedToken = crypto
@@ -380,7 +394,7 @@ const forgotPassword = async (req, res) => {
 		user.passwordResetExpires = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
 		await user.save({ validateBeforeSave: false });
 
-		const frontendUrl = process.env.FRONTEND_USER_URL || "https://novelangel.com";
+		const frontendUrl = (isAdminApp && process.env.FRONTEND_URL) || process.env.FRONTEND_USER_URL || "https://novelangel.com";
 		const resetUrl = `${frontendUrl}/reset-password?token=${resetToken}`;
 
 		const emailResult = await sendEmail({
@@ -475,7 +489,7 @@ const resetPassword = async (req, res) => {
 		await user.save();
 
 		// Send security confirmation email (non-blocking)
-		const frontendUrl = process.env.FRONTEND_USER_URL || "https://novelangel.com";
+		const frontendUrl = (user.role === "admin" && process.env.FRONTEND_URL) || process.env.FRONTEND_USER_URL || "https://novelangel.com";
 		sendEmail({
 			to: user.email,
 			subject: "Your Novel Angel Password Was Changed",
