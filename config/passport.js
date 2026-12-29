@@ -12,6 +12,9 @@ const {
 	processReferralEmailVerified,
 } = referralService;
 
+// Set by the admin app's "Continue with Google" button (see userRoute.js)
+const ADMIN_OAUTH_STATE = "app:admin";
+
 const escapeHtml = (str = "") =>
 	String(str)
 		.replace(/&/g, "&amp;")
@@ -38,7 +41,13 @@ passport.use(
 				const email = profile.emails?.[0]?.value;
 				if (!email) return done(null, false, { message: "No email from Google" });
 
+				const isAdminFlow = req.query?.state === ADMIN_OAUTH_STATE;
 				let user = await User.findOne({ email });
+
+				// Admin portal: only existing admins can sign in. Never create an account from here.
+				if (isAdminFlow && (!user || user.role !== "admin")) {
+					return done(null, false, { message: "Not an admin account", code: "not_admin" });
+				}
 
 				// If user doesn’t exist, create one (without password)
 				if (!user) {
