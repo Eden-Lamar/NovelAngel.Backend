@@ -68,26 +68,49 @@ const distributePreviousMonthLeaderboardPrizes = async () => {
 
 		const user = await User.findById(entry.user).select('email username');
 		if (user) {
-			await sendEmail({
-				to: user.email,
-				subject: `🏆 You placed #${rank} on the NovelAngel Monthly Leaderboard!`,
-				title: `Congratulations, #${rank} Reader!`,
-				body: `<p>Hi ${user.username},</p>
-								<p>You finished <b>#${rank}</b> on the NovelAngel leaderboard for <b>${previousMonth}</b> with <b>${entry.points} points</b>!</p>
-								<p>We've credited your wallet with <b>${prizeCoins} bonus coins</b> as your monthly prize.</p>`,
-				ctaText: 'View Rewards Wallet',
-				ctaUrl: `${process.env.FRONTEND_USER_URL}/rewards`,
-			});
+			try {
+				await sendEmail({
+					to: user.email,
+					subject: `🏆 You placed #${rank} on the Novel Angel Monthly Leaderboard!`,
+					preheader: `You finished #${rank} in ${previousMonth} and earned ${prizeCoins.toLocaleString()} bonus coins.`,
+					topLabel: 'Monthly reward',
+					eyebrow: `${previousMonth} Leaderboard`,
+					title: `You placed #${rank}!`,
+					body: `<p style="margin:0 0 16px 0;">Hi ${user.username},</p>
+							<p style="margin:0;">Congratulations on finishing at the top of the Novel Angel leaderboard for <strong>${previousMonth}</strong>. Your bonus coins have been credited to your rewards wallet and are ready to use on premium chapters.</p>`,
+					details: [
+						{ label: 'Final rank', value: `#${rank}` },
+						{ label: 'Points earned', value: `${entry.points.toLocaleString()} pts` },
+						{ label: 'Bonus prize', value: `+${prizeCoins.toLocaleString()} coins` },
+					],
+					ctaText: 'View Rewards Wallet',
+					ctaUrl: `${process.env.FRONTEND_USER_URL}/rewards`,
+					footnote: 'Bonus coins expire at the end of the next calendar month.',
+				});
+			} catch (emailErr) {
+				console.error(`Failed to send leaderboard prize email to ${user.email}:`, emailErr.message);
+			}
 		}
 	}
 
 	console.log(`Distributed leaderboard prizes for ${previousMonth} to ${winners.length} winner(s).`);
 };
 
-// Runs daily at 00:10 America/New_York
-cron.schedule('10 0 * * *', distributePreviousMonthLeaderboardPrizes, {
-	timezone: 'America/New_York',
+// Run once on startup (catches up if server was asleep/restarted at 00:10 NY time)
+distributePreviousMonthLeaderboardPrizes().catch((err) => {
+	console.error('Startup leaderboard prize check failed:', err);
 });
+
+// Runs daily at 00:10 America/New_York
+cron.schedule(
+	'10 0 * * *',
+	() => {
+		distributePreviousMonthLeaderboardPrizes().catch((err) => {
+			console.error('Leaderboard prize job failed:', err);
+		});
+	},
+	{ timezone: 'America/New_York' }
+);
 
 console.log('⏰ Monthly leaderboard prize distribution job scheduled (America/New_York).');
 
