@@ -2,1055 +2,641 @@ const { OpenAI } = require("openai");
 const Vocab = require("../models/Vocab");
 
 // --- CONFIGURATION ---
-const PRIMARY_MODEL = "deepseek/deepseek-v4-flash-0731"; // , "deepseek/deepseek-v4-flash-0731", "deepseek/deepseek-v4-pro-0813", "google/gemini-3.8-flash", "moonshotai/kimi-k3"
-// const FALLBACK_MODEL = "gemini-2.5-flash";
+const PRIMARY_MODEL = process.env.TRANSLATION_MODEL || "deepseek/deepseek-v4-flash-0731";
+// Used only for lines the primary model fails to deliver
+const FALLBACK_MODEL = process.env.TRANSLATION_FALLBACK_MODEL || "google/gemini-3.8-flash";
+// "none" is fastest. Try "low" and compare the output on a few chapters.
+const PROSE_REASONING = process.env.TRANSLATION_REASONING || "none";
+// Second pass that compares the English with the Chinese and fixes serious errors
+const REVIEW = (process.env.TRANSLATION_REVIEW || process.env.TRANSLATION_GRAMMAR_CHECK) !== "off";
+const CHUNK_CHARS = 2500;
+const CONCURRENCY = 4;
+const CONTEXT_LINES = 6;
 
-let primaryQuotaExhausted = false;
-
-
-// Initialize the OpenAI client pointing to OpenRouter
 const openai = new OpenAI({
 	baseURL: "https://openrouter.ai/api/v1",
 	apiKey: process.env.OPENROUTER_API_KEY,
-	// Optional: Add default max retries to let the SDK handle network blips
-	maxRetries: 3,
+	maxRetries: 2, // the SDK backs off on 429 / 5xx / network errors
+	timeout: 120000,
 });
 
-// Initialize the client
-// const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+// --- TEXT HELPERS ---
+const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff]/;
+const CJK_ALL = new RegExp(CJK.source, "g");
 
-// Helper function
-const escapeRegex = (str) => {
-	if (typeof str !== "string") return "";
-	return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-};
+const escapeRegex = (str) => (typeof str === "string" ? str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "");
 
+const toLines = (text) => (text || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
 
-// More reliable paragraph counting (prefers real paragraph breaks)
-const countParagraphs = (text) => {
-	if (!text) return 0;
-	return text
-		.split(/\n+/) // Split by any number of consecutive newlines
-		.map(p => p.trim())
-		.filter(p => p.length > 0).length;
-};
+const SCENE_BREAK = "***";
 
-// DYNAMIC SEMANTIC CHUNKING
-const chunkText = (text, maxChunkSize = 2500) => {
-	// Split consistently by any newline
-	const paragraphs = text.split(/\n+/);
-	const chunks = [];
-	let currentChunk = "";
-	let lastContext = "";
-	let currentParaCount = 0;
+// Some source sites split a paragraph in the middle of a censored word and put the pieces in
+// REVERSE order (the end of the paragraph comes first). Rejoin them, but only when the
+// two edges really form one of these words, so ordinary lines are never touched.
+const SPLIT_WORDS = new Set([
+	"賣淫", "卖淫", "嫖娼", "妓女", "乳房", "乳頭", "乳头", "強姦", "强奸", "性交", "性愛", "性爱",
+	"做愛", "做爱", "陰道", "阴道", "陰莖", "阴茎", "裸體", "裸体", "吸毒", "毒品", "自殺", "自杀",
+]);
+const LINE_END = /[。！？!?….~～」』”’"'）)】\]：:；;，,—*]$/;
 
-	for (const p of paragraphs) {
-		const trimmed = p.trim();
-		if (!trimmed) continue;
-
-		if ((currentChunk.length + trimmed.length) > maxChunkSize && currentChunk.length > 0) {
-			chunks.push({
-				text: currentChunk.trim(),
-				context: lastContext,
-				paraCount: currentParaCount
-			});
-			lastContext = currentChunk.slice(-180);
-			currentChunk = trimmed + "\n\n"; // Standardize to double newlines for output
-			currentParaCount = 1;
-		} else {
-			currentChunk += trimmed + "\n\n";
-			currentParaCount++;
+const rejoinSplitParagraphs = (lines) => {
+	const out = [];
+	const joins = (a, b) => Boolean(a && b) && !LINE_END.test(a) && SPLIT_WORDS.has(a.slice(-1) + b[0]);
+	for (let i = 0; i < lines.length; i++) {
+		let line = lines[i];
+		if (joins(line, out[out.length - 1])) {
+			// Reversed: keep taking earlier pieces until the paragraph ends properly
+			do line += out.pop(); while (out.length && !LINE_END.test(line) && out[out.length - 1] !== SCENE_BREAK);
+		} else if (joins(line, lines[i + 1])) {
+			line += lines[++i];
 		}
+		out.push(line);
 	}
-
-	if (currentChunk.trim()) {
-		chunks.push({
-			text: currentChunk.trim(),
-			context: lastContext,
-			paraCount: currentParaCount
-		});
-	}
-
-	return chunks;
+	return out;
 };
 
-// Normalize text for fuzzy glossary matching
-const normalizeForMatch = (str) => {
-	if (!str) return "";
-	return str
-		.toLowerCase()
-		.replace(/[-–—]/g, " ")
-		.replace(/[^\w\s\u4e00-\u9fff]/g, "") // keep Chinese + alphanumeric
-		.replace(/\s+/g, " ")
+// One break between scenes, none at the edges
+const tidySceneBreaks = (lines) =>
+	lines.filter((l, i) => l !== SCENE_BREAK || (i > 0 && i < lines.length - 1 && lines[i + 1] !== SCENE_BREAK));
+
+// Whole lines of site promotion ("remember this site's address..."), never lines of dialogue
+const SITE_PROMO = /^(?![^\n]*[“”「」『』"])[^\n]{0,40}(本站|本[书書](最新|首[发發])|手[机機](版|用[户戶]))[^\n]{0,40}(域名|[网網]址|地址|[阅閱][读讀]|更新|首[发發]|收藏)[^\n]{0,40}$/gm;
+
+const sanitizeChineseText = (text) =>
+	(text || "")
+		.replace(/\r/g, "")
+		.replace(/[\u200B-\u200D\uFEFF]/g, "")
+		.replace(/(https?:\/\/|www\.)[^\s\u3000-\u9fff\uff00-\uffef]+/gi, "")
+		.replace(/[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|cc|info|xyz|top|vip)\b/gi, "")
+		.replace(/69[书書]吧|69shuba/gi, "")
+		.replace(SITE_PROMO, "")
+		.replace(/[（(]本章完[）)]/g, "")
+		.replace(/^\s*正文完\s*$/gm, "")
+		.replace(/^\s*[—–\-_=]{2,}\s*$/gm, SCENE_BREAK)
 		.trim();
-};
 
-// --- 1. NEW: AGGRESSIVE SANITIZATION ---
-const sanitizeChineseText = (text) => {
-	if (!text) return "";
-	return text
-		.replace(/[\u200B-\u200D\uFEFF]/g, '') // Remove zero-width hidden characters
-		.replace(/[a-zA-Z0-9.-]+\.com/gi, '') // Strip hidden URLs
-		.replace(/(69书吧|69shuba|www\.69shuba\.com)/gi, '') // Strip anti-piracy tags
-		// Remove "本章完" and similar end markers
-		.replace(/\(本章完\)\s*$/g, '')
-		.replace(/（本章完）\s*$/g, '')
-		.replace(/正文完\s*$/g, '')
-
-		// Remove common author note / outbound commentary blocks
-		// This targets the typical "author speaking" section at the end
-
-
-		// Broader cleanup for vote / collection begging
-		.replace(/(求|请|感谢|谢谢|喜欢的话).*?(票|收藏|推荐|支持|追读|打赏|点赞|月票|订阅|收藏).*?$/gm, '')
-
-		// Remove leftover decorative lines or separators often used before author notes
-		.replace(/^[—–\-_=]{2,}\s*$/gm, '')
-
-		.trim();
-};
+// Author notes are only looked for in the closing lines, and only at the START of a line,
+// so dialogue such as "请把车票给我" is never touched.
+const NOTE_START = /^[（(【\[]?\s*(作者有[话話]|作者的[话話]|作者留言|作者菌|ps[:：.]|求(月票|推[荐薦]票|收藏|追[读讀]|[订訂][阅閱]|打[赏賞])|感[谢謝].{0,30}(月票|推[荐薦]票|打[赏賞]|盟主))/i;
 
 const removeAuthorNotes = (text) => {
-	// Common patterns that usually indicate the start of an author note
-	const authorNoteMarkers = [
-		/又是一年/,
-		/男女主/,
-		/字数差不多/,
-		/后面.*存稿/,
-		/正式连载/,
-		/请收藏/,
-		/么么哒/,
-		/啦啦啦/,
-		/作者有话/,
-		/作者的话/,
-		/感言/,
-	];
-
-	for (const marker of authorNoteMarkers) {
-		const match = text.search(marker);
-		if (match > 0) {
-			// Only cut if the marker appears in the last 15% of the text
-			if (match > text.length * 0.85) {
-				return text.slice(0, match).trim();
-			}
-		}
-	}
-
-	return text;
+	const lines = toLines(text);
+	const tailStart = Math.max(1, lines.length - Math.max(5, Math.ceil(lines.length * 0.15)));
+	const cut = lines.findIndex((l, i) => i >= tailStart && NOTE_START.test(l));
+	return (cut === -1 ? lines : lines.slice(0, cut)).join("\n");
 };
 
-const NAME_PARTICLES = /^(Mc|Mac|De|Da|Di|Du|Van|Von|La|Le|O|St|Des|Del|Della)$/;
-
-const normalizeSpacedPinyin = (text, protectedTerms = []) => {
-	if (!text) return text;
-
-	// Build a set of exact canonical forms we must never touch
-	const protectedSet = new Set(
-		protectedTerms
-			.flatMap(t => String(t).split(/\s+/))
-			.filter(Boolean)
-	);
-
-	return text.replace(/\b([A-Z][a-z]+)([A-Z][a-z]+)\b/g, (match, a, b) => {
-		if (protectedSet.has(match)) return match;   // exact glossary token
-		if (NAME_PARTICLES.test(a)) return match;    // McKinney, DeAndre, LaMarcus
-		return `${a} ${b}`;
-	});
+const normalizeChapterInput = (title, content) => {
+	let out = (content || "").trim();
+	// Only drop a repeated title when it sits on its own line
+	if (title) out = out.replace(new RegExp(`^${escapeRegex(title.trim())}[ \\t]*(\\r?\\n|$)`), "");
+	return out.replace(/^\s*第\s*[零〇一二两三四五六七八九十百千\d]+\s*章[^\n。！？“”]{0,40}(\r?\n|$)/, "").trim();
 };
 
-const looksAbruptlyCut = (text) => {
-	const t = (text || "").trim();
-	if (!t) return true;
+const SPEECH_VERB = /\b(said|says|asked|replied|answered|shouted|yelled|cried|called|whispered|murmured|muttered|barked|snapped|added|continued|exclaimed|screamed|announced|blurted|demanded|cursed|began)\b/i;
 
-	const lastLine = t.split(/\n+/).filter(Boolean).pop() || "";
-	const lastChar = t.slice(-1);
+// Applied one line at a time, so it can never merge paragraphs
+const polishLine = (line) =>
+	line
+		.replace(/(\d)\s*[—―]\s*(\d)/g, "$1–$2")
+		.replace(/\s*(?:—|―|--)+\s*(?=[!?])/g, "") // "Ah——!" -> "Ah!"
+		.replace(/\s*(?:—|―|--)+(?=["”’']|$)/g, "...") // interrupted speech
+		.replace(/^(["“‘']?)\s*(?:—|―|--)+\s*/, "$1")
+		.replace(/([.,!?;:…])\s*(?:—|―|--)+\s*/g, "$1 ")
+		.replace(/\s*(?:—|―|--)+\s*/g, ", ")
+		// He said: "Hi" -> He said, "Hi"   |   He raised his hand: "Hi" -> He raised his hand. "Hi"
+		.replace(/(?<![\]】])[:：]\s*(?=["“])/g, (_m, offset, whole) =>
+			SPEECH_VERB.test(whole.slice(0, offset).split(/[.!?]\s/).pop()) ? ", " : ". ")
+		.replace(/([.!?,])\s*[~～]+/g, "$1")
+		.replace(/[~～]+(?=["”’']|$)/g, ".")
+		.trim();
 
-	// Ends mid-word / mid-clause
-	if (/[A-Za-z0-9]$/.test(lastChar) && !/[.!?”"’'~…]/.test(lastChar)) return true;
+const isAbort = (e, signal) => Boolean(signal?.aborted) || e?.name === "AbortError" || e?.constructor?.name === "APIUserAbortError";
 
-	// Short trailing line that looks incomplete
-	if (
-		lastLine.length < 40 &&
-		!/[.!?”"’]$/.test(lastLine) &&
-		/\b(heard|said|opened|looked|was|were|the|a|an|to|of|and)\b/i.test(lastLine)
-	) {
-		return true;
-	}
-
-	return false;
-};
-
-
-const removeNearDuplicateParagraphs = (text) => {
-	const paras = text.split(/\n+/).map(p => p.trim()).filter(Boolean);
-	const result = [];
-	const recentParas = []; // Keep track of last 10 paragraphs
-	let duplicateCount = 0;
-
-	for (const p of paras) {
-		// Extract significant words (4+ letters) for comparison
-		const words = p.toLowerCase().match(/\b[a-z]{4,}\b/g) || [];
-
-		// If it's a very short line (like dialogue), skip deep comparison
-		if (words.length < 3) {
-			result.push(p);
-			recentParas.push({ text: p, words: new Set(words) });
-			if (recentParas.length > 10) recentParas.shift();
-			continue;
-		}
-
-		const wordSet = new Set(words);
-		let isDuplicate = false;
-
-		for (const recent of recentParas) {
-			if (recent.words.size < 3) continue;
-
-			let overlap = 0;
-			for (const w of wordSet) {
-				if (recent.words.has(w)) overlap++;
-			}
-
-			// Calculate Jaccard Similarity (Overlap / Total Unique Words)
-			const union = new Set([...wordSet, ...recent.words]).size;
-			const similarity = overlap / union;
-
-			// If they share more than 50% of significant words, it's a ghost duplicate
-			if (similarity > 0.50) {
-				isDuplicate = true;
-				break;
-			}
-		}
-
-		if (isDuplicate) {
-			duplicateCount++;
-		} else {
-			result.push(p);
-			recentParas.push({ text: p, words: wordSet });
-			if (recentParas.length > 10) recentParas.shift();
-		}
-	}
-
-	return { cleanedText: result.join('\n\n'), duplicateCount };
-};
-
+// Errors that will not fix themselves on retry: bad request, bad key, out of credit
+const isFatal = (e) => [400, 401, 402].includes(e?.status);
 
 const safeParseJson = (raw) => {
-	if (!raw) return null;
-	const match = raw.match(/\{[\s\S]*\}/); // Extracts everything from { to }
+	const match = (raw || "").match(/\{[\s\S]*\}/);
 	if (!match) return null;
 	try { return JSON.parse(match[0]); } catch { return null; }
 };
 
-// // --- 2. NEW: DYNAMIC SEMANTIC CHUNKING ---
-// const chunkText = (text, maxChunkSize = 2500) => {
-// 	// Split by double newline or single newline to isolate paragraphs
-// 	const paragraphs = text.split(/\n\s*\n|\n/);
-// 	const chunks = [];
-// 	let currentChunk = "";
-// 	let lastContext = "";
-// 	let currentParaCount = 0;
-
-// 	for (const p of paragraphs) {
-// 		const trimmed = p.trim();
-// 		if (!trimmed) continue;
-
-// 		if ((currentChunk.length + trimmed.length) > maxChunkSize && currentChunk.length > 0) {
-// 			chunks.push({
-// 				text: currentChunk.trim(),
-// 				context: lastContext,
-// 				paraCount: currentParaCount
-// 			});
-// 			// Save the last ~300 chars to feed as context to the next chunk
-// 			lastContext = currentChunk.slice(-180);
-// 			currentChunk = trimmed + "\n";
-// 			currentParaCount = 1;
-// 		} else {
-// 			currentChunk += trimmed + "\n";
-// 			currentParaCount++;
-// 		}
-// 	}
-
-// 	if (currentChunk.trim()) {
-// 		chunks.push({
-// 			text: currentChunk.trim(),
-// 			context: lastContext,
-// 			paraCount: currentParaCount
-// 		});
-// 	}
-
-// 	return chunks;
-// };
-
-const parseVocabLine = (line, onLog) => {
-	if (!line || typeof line !== "string") return null;
-
-	let raw = line.trim();
-	if (!raw) return null;
-
-	// NEW: Strip markdown bullets or numbered lists just in case the AI disobeys
-	raw = raw.replace(/^[-*•]\s+/, '').replace(/^\d+\.\s+/, '').trim();
-
-	if (/^[^=]+=[^=]+$/.test(raw)) {
-		const idx = raw.indexOf('=');
-		return {
-			original: raw.slice(0, idx).trim(),
-			translation: raw.slice(idx + 1).trim(),
-			fixed: false
-		};
+// --- MODEL CALL ---
+const callAI = async (system, user, { model = PRIMARY_MODEL, maxTokens = 8000, reasoning = "none", json = false, signal } = {}) => {
+	const payload = {
+		model,
+		temperature: json ? 0.1 : 0.3,
+		max_tokens: maxTokens,
+		messages: [
+			{ role: "system", content: system },
+			{ role: "user", content: user },
+		],
+		provider: { sort: "throughput" }, // prefer the fastest host
+	};
+	// Omitting "reasoning" does NOT turn it off; it has to be disabled explicitly.
+	// The fallback model keeps its own default.
+	if (model === PRIMARY_MODEL) {
+		payload.reasoning = reasoning === "none" ? { enabled: false } : { effort: reasoning };
 	}
+	if (json) payload.response_format = { type: "json_object" };
 
-	const sepMatch = raw.match(/^(.+?)\s*(?:-|–|—|:)\s*(.+)$/);
-	if (sepMatch) {
-		return {
-			original: sepMatch[1].trim(),
-			translation: sepMatch[2].trim(),
-			fixed: true
-		};
-	}
+	const response = await openai.chat.completions.create(payload, { signal });
+	const choice = response.choices?.[0];
+	if (!choice) throw new Error(`No completion returned: ${response.error?.message || "unknown provider error"}`);
+	return { text: (choice.message?.content || "").trim(), finishReason: choice.finish_reason };
+};
 
-	const heuristic = raw.match(/^([\u4e00-\u9fff]{2,})\s+(.+)$/);
-	if (heuristic && heuristic[2].length >= 2) {
-		return {
-			original: heuristic[1].trim(),
-			translation: heuristic[2].trim(),
-			fixed: true
-		};
+// Run tasks in parallel. If one fails, cancel the rest so you stop paying for them.
+const runPool = async (items, limit, worker, parentSignal) => {
+	const controller = new AbortController();
+	const onAbort = () => controller.abort();
+	if (parentSignal?.aborted) controller.abort();
+	parentSignal?.addEventListener("abort", onAbort, { once: true });
+
+	const results = new Array(items.length);
+	let next = 0;
+	let failure = null;
+
+	const run = async () => {
+		while (next < items.length && !controller.signal.aborted) {
+			const i = next++;
+			try {
+				results[i] = await worker(items[i], i, controller.signal);
+			} catch (e) {
+				failure = failure || e;
+				controller.abort();
+			}
+		}
+	};
+
+	try {
+		await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+	} finally {
+		parentSignal?.removeEventListener("abort", onAbort);
 	}
+	if (parentSignal?.aborted) throw Object.assign(new Error("Translation aborted"), { name: "AbortError" });
+	if (failure) throw failure;
+	return results;
+};
+
+const groupBySize = (items, maxChars) => {
+	const groups = [];
+	let size = 0;
+	for (const item of items) {
+		if (!groups.length || size + item.zh.length > maxChars) {
+			groups.push([]);
+			size = 0;
+		}
+		groups[groups.length - 1].push(item);
+		size += item.zh.length;
+	}
+	return groups;
+};
+
+// --- HALLUCINATION AND DUPLICATION CHECKS ---
+// These only trigger a retry, so an occasional false alarm costs time, never content.
+const AI_CHATTER = /^\W*(here('s| is) the (\w+ )?translation|translation( is)? (complete|note)|end of translation|translator['’]?s? note|t\/n\b|as an ai\b|i('m| am) sorry, but i (can|am)|i (cannot|can['’]t) (translate|assist|help with)|please provide (the|more) (text|chinese|original|context))/i;
+const ZH_QUOTE = /[“”「」『』"‘’]/;
+
+const lineProblem = (zh, en, sourceUsesQuotes) => {
+	const cjkCount = (zh.match(CJK_ALL) || []).length;
+	const letters = (zh.match(/[\p{L}\p{N}]/gu) || []).length;
+	if (AI_CHATTER.test(en)) return "AI commentary";
+	if (en.length > letters * 8 + 80) return "added content";
+	if (cjkCount >= 15 && en.length < cjkCount * 1.2) return "missing content";
+	// Speech on one side only usually means the lines have shifted
+	if (/^[“「『"]/.test(zh) && !/["“”‘「]/.test(en)) return "lost dialogue";
+	if (sourceUsesQuotes && /^["“]/.test(en) && !ZH_QUOTE.test(zh)) return "unexpected dialogue";
 	return null;
 };
 
-const enforceCanonicalVocab = (text, vocabDocs, chineseSource) => {
-	let output = text;
-	const corrections = [];
-
-	const sorted = [...vocabDocs].sort(
-		(a, b) => b.original.length - a.original.length
-	);
-
-	for (const { original, translation } of sorted) {
-		if (original.length < 2) continue;
-		if (!chineseSource.includes(original)) continue;
-
-		// 1. Always fix leaked Chinese characters
-		const escapedOriginal = escapeRegex(original);
-		const chineseRegex = new RegExp(escapedOriginal, "g");
-		const beforeFix = output;
-		output = output.replace(chineseRegex, translation);
-
-		if (output !== beforeFix) {
-			corrections.push(`Fixed leaked Chinese: ${original} → ${translation}`);
-		}
-
-		// 2. Normalize common English variants of the forced term
-		// Only do this for clean English terms (names, titles, etc.)
-		if (/^[a-zA-Z0-9\s\-']+$/.test(translation)) {
-			const escapedTranslation = escapeRegex(translation);
-
-			// Match common variations: different spacing, hyphens, or case
-			const variantRegex = new RegExp(
-				`\\b${escapedTranslation.replace(/\s+/g, '[\\s\\-]*')}\\b`,
-				"gi"
-			);
-
-			const beforeEnglish = output;
-			output = output.replace(variantRegex, translation);
-
-			if (output !== beforeEnglish) {
-				corrections.push(`Normalized English variant → ${translation}`);
-			}
-		}
-	}
-
-
-	return { output, corrections };
+const overlap = (a, b) => {
+	let shared = 0;
+	for (const x of a) if (b.has(x)) shared++;
+	return shared / (a.size + b.size - shared || 1);
+};
+const wordSet = (en) => new Set(en.toLowerCase().match(/[a-z0-9']+/g) || []);
+const pairSet = (zh) => {
+	const chars = zh.match(CJK_ALL) || [];
+	return new Set(chars.slice(1).map((c, i) => chars[i] + c));
 };
 
-const correctMissedVocabTerms = async (englishText, chineseParagraphs, missedTermsData, callAI, onLog, abortSignal) => {
-	if (missedTermsData.length === 0) return englishText;
-
-	const englishParagraphs = englishText.split(/\n+/).map(p => p.trim()).filter(Boolean);
-	const isSynced = englishParagraphs.length === chineseParagraphs.length;
-
-	if (!isSynced) {
-		onLog("warning", `Paragraph count mismatch (EN ${englishParagraphs.length} vs ZH ${chineseParagraphs.length}). Switching to fuzzy keyword targeting...`);
-	}
-
-	const paraFixMap = new Map(); // targetIdx -> [{ original, term }]
-
-	for (const { term, original, paragraphs } of missedTermsData) {
-		let targetIndices = [];
-
-		if (isSynced) {
-			// Exact 1:1 mapping (convert to 0-based index)
-			targetIndices = paragraphs.map(p => p - 1);
-		} else {
-			// Fuzzy Keyword Targeting
-			// Break the mandatory term into significant words (e.g. "Patrick Ewing" -> ["Patrick", "Ewing"])
-			const words = term.split(/[\s\-]+/).filter(w => w.length > 2);
-
-			englishParagraphs.forEach((enPara, idx) => {
-				// Search for any piece of the English name (using word boundaries to avoid false positives)
-				const hasPartialMatch = words.some(w => {
-					const regex = new RegExp(`\\b${escapeRegex(w)}\\b`, 'i');
-					return regex.test(enPara);
-				});
-
-				// If we find a partial English match, or the raw Chinese leaked, flag this paragraph
-				if (hasPartialMatch || enPara.includes(original)) {
-					targetIndices.push(idx);
-				}
-			});
-		}
-
-		for (const targetIdx of targetIndices) {
-			if (targetIdx >= 0 && targetIdx < englishParagraphs.length) {
-				if (!paraFixMap.has(targetIdx)) paraFixMap.set(targetIdx, []);
-				// Prevent duplicate instructions for the same paragraph
-				if (!paraFixMap.get(targetIdx).some(t => t.term === term)) {
-					paraFixMap.get(targetIdx).push({ original, term });
-				}
+// Lines whose English is nearly identical although their Chinese is not.
+// Repetition that exists in the original is kept.
+const findCopies = (lines, translated) => {
+	const copies = new Set();
+	const seen = [];
+	for (const { id, zh } of lines) {
+		const words = wordSet(translated.get(id) || "");
+		if (words.size < 6) continue;
+		const pairs = pairSet(zh);
+		for (const other of seen) {
+			if (overlap(words, other.words) > 0.85 && overlap(pairs, other.pairs) < 0.5) {
+				copies.add(id).add(other.id);
 			}
 		}
+		seen.push({ id, words, pairs });
 	}
-
-	if (paraFixMap.size === 0) return englishText; // Nothing found to fix
-
-	// --- Execute Corrections in Parallel ---
-	const correctionPromises = Array.from(paraFixMap.entries()).map(async ([targetIdx, terms]) => {
-		const enParagraph = englishParagraphs[targetIdx];
-		const zhParagraph = chineseParagraphs[targetIdx]; // NEW: Grab the original Chinese!
-
-		if (!enParagraph) return 0;
-
-		const termList = terms.map(t => `- "${t.original}" MUST be translated as "${t.term}"`).join('\n');
-
-		const correctionInstruction = `You are fixing a single paragraph of a translated novel to enforce mandatory terminology.
-
-ORIGINAL CHINESE PARAGRAPH:
-${zhParagraph || "N/A"}
-
-CURRENT ENGLISH PARAGRAPH:
-${enParagraph}
-
-MANDATORY TERMINOLOGY TO ENFORCE:
-${termList}
-
-Rules:
-- Rewrite the CURRENT ENGLISH PARAGRAPH so it uses the exact mandated English term(s) above.
-- NEVER talk to the user. Do not ask for more text. Do not explain your changes.
-- Output ONLY the newly corrected English paragraph.`;
-
-		try {
-			// Keep the prompt payload incredibly simple since the context is in the instruction
-			const corrected = await callAI("Fix the terminology and output only the story text.", correctionInstruction, { maxTokens: 2000, signal: abortSignal });
-
-			// NEW: The Hard-Stop Regex Shield
-			// Catches standard AI refusal/conversational phrases
-			const aiRefusalRegex = /(I need the original|Please provide|As an AI|I cannot|I apologize|Here is the corrected)/i;
-
-			if (corrected && corrected.trim()) {
-				if (aiRefusalRegex.test(corrected)) {
-					onLog("warning", `AI injection detected during vocab correction for paragraph ${targetIdx + 1}. Keeping original text to prevent corruption.`);
-					return 0; // Abort the fix, preserve the original English text
-				}
-
-				englishParagraphs[targetIdx] = corrected.trim();
-				return 1;
-			}
-		} catch (e) {
-			if (e.name === 'AbortError' || e.constructor.name === 'APIUserAbortError' || /aborted/i.test(e.message)) throw e;
-			onLog("warning", `Vocab correction failed for target paragraph: ${e.message}`);
-		}
-		return 0;
-	});
-
-	const correctionResults = await Promise.all(correctionPromises);
-	const correctedCount = correctionResults.reduce((sum, count) => sum + count, 0);
-
-	if (correctedCount > 0) {
-		onLog("info", `🔧 Corrected ${correctedCount} paragraph(s) for missed glossary terms.`);
-	}
-
-	return englishParagraphs.join('\n\n');
+	return copies;
 };
-// const retryWithBackoff = async (fn, onLog, maxRetries = 3) => {
-// 	let attempt = 0;
-// 	let delay = 3000; // Start with a 3-second delay
 
-// 	while (attempt <= maxRetries) {
-// 		try {
-// 			return await fn();
-// 		} catch (e) {
-// 			const status = e?.status;
-// 			const message = e?.message || "";
+// --- NUMBERED-LINE PROTOCOL ---
+const formatLines = (lines) => lines.map((l) => `[${l.id}] ${l.zh}`).join("\n");
 
-// 			// Target capacity errors (503, 429) and our structural truncation errors
-// 			const shouldRetry =
-// 				status === 500 ||
-// 				status === 503 ||
-// 				status === 429 || // Too Many Requests
-// 				message.includes("Truncation detected") ||
-// 				/INTERNAL|UNAVAILABLE/i.test(message);
+const parseNumbered = (text) => {
+	const map = new Map();
+	let current = null;
+	for (const raw of toLines(text)) {
+		if (raw.startsWith("```") || (!/^\**\[\d+\]/.test(raw) && AI_CHATTER.test(raw))) continue;
+		const m = raw.match(/^\**\[(\d+)\]\**\s*(.*)$/);
+		if (m) {
+			current = Number(m[1]);
+			map.set(current, m[2].trim());
+		} else if (current !== null) {
+			map.set(current, `${map.get(current)} ${raw}`.trim());
+		}
+	}
+	return map;
+};
 
-// 			if (shouldRetry && attempt < maxRetries) {
-// 				attempt++;
-// 				onLog("warning", `API busy or validation failed (${status || 'error'}). Retrying chunk (Attempt ${attempt}/${maxRetries}) in ${delay / 1000}s...`);
-
-// 				await new Promise(r => setTimeout(r, delay));
-// 				delay *= 2; // Double the delay for the next attempt (3s -> 6s -> 12s)
-// 				continue;
-// 			}
-
-// 			// If we exhaust all retries or hit a fatal error (like 400 Bad Request), throw it
-// 			throw e;
-// 		}
-// 	}
-// };
-
-const normalizeChapterInput = (title, content) => {
-	const escapedTitle = escapeRegex(title);
-	return content
-		.replace(new RegExp(`^\\s*${escapedTitle}\\s*\\n?`), '')
-		.replace(/^\s*第\s*[一二三四五六七八九十百千\d]+\s*章[·.\- ]*[^\n]*\n?/, '')
-		.trim();
-}
-
+// --- VOCABULARY ---
 const vocabCache = new Map();
 
-const getVocabData = async (bookId) => {
-	if (vocabCache.has(bookId)) {
-		return vocabCache.get(bookId);
-	}
-	const vocabDocs = await Vocab.find({ book: bookId });
-	const vocabString = vocabDocs.map(v => `${v.original}=${v.translation}`).join('\n');
-	const data = { vocabDocs, vocabString };
-	vocabCache.set(bookId, data);
-	return data;
+const getVocabDocs = async (bookId) => {
+	const key = String(bookId); // ObjectId instances never match as Map keys
+	if (!vocabCache.has(key)) vocabCache.set(key, await Vocab.find({ book: bookId }));
+	return vocabCache.get(key);
 };
 
-const translateChapter = async (chineseTitle, chineseContent, bookId, bookTitle, onLog = () => { }, abortSignal) => {
+const glossaryBlock = (vocab, zhText) => {
+	const active = vocab.filter((v) => zhText.includes(v.original));
+	return active.length ? active.map((v) => `${v.original}=${v.translation}`).join("\n") : "";
+};
 
-	// const getRawText = (response) => {
-	// 	let rawText = null;
-	// 	if (response.text && typeof response.text === 'function') {
-	// 		try { rawText = response.text(); } catch (err) { }
-	// 	}
-	// 	if (!rawText && response.candidates && response.candidates[0]) {
-	// 		rawText = response.candidates[0].content?.parts?.[0]?.text;
-	// 	}
-	// 	return rawText || "";
-	// };
+const extractionInstruction = `You build the glossary for translating a Chinese web novel chapter into English. List names and fixed terms whose English must stay identical everywhere.
 
-	// --- NEW: OPENAI SDK API CALL ---
-	const callAI = async (prompt, systemInstruction, options = {}) => {
-		// Default to 8192, but allow overrides
-		const maxTokens = options.maxTokens || 8192;
-		// Default to throwing an error on truncation, but allow bypassing it
-		const throwOnLength = options.throwOnLength !== undefined ? options.throwOnLength : true;
+INCLUDE: characters, places, organizations, venues, and every name-based form of address (城哥, 小雅, 顧三爺), plus online usernames.
+SKIP: ordinary words, common endearments (寶貝 = just "baby" or "darling"), generic product words (席夢思 = just "mattress"), job titles on their own.
 
-		// 1. Build the base payload
-		const apiPayload = {
-			model: PRIMARY_MODEL,
-			temperature: 0.1,
-			max_tokens: maxTokens,
-			messages: [
-				{ role: "system", content: systemInstruction },
-				{ role: "user", content: prompt }
-			]
-		};
+HOW TO RENDER
+- Personal names of Chinese characters: standard pinyin, surname first (林小雨 = Lin Xiaoyu).
+- ONLINE USERNAMES, screen names and descriptive nicknames: translate the MEANING, never pinyin (寶媽 = Baby's Mom, 雪菜 = Snow Veggie, 土豆 = Potato, 夜末黃昏 = Twilight at Night's End). Leave out prefixes such as 匿名.
+- Organizations and venues: pinyin or meaning for the name, but always translate the category word (義信堂會 = Yixin Society, 萬象廣場 = Wanxiang Plaza).
+- Forms of address: natural English, same style throughout (城哥 = Brother Cheng).
+- Phonetic transliterations of foreign names: the real spelling (罗杰 = Roger, not Luo Jie). Judge from the setting and surrounding names.
+- Real public figures: their documented English name.
+- An alias that is just another spelling of a known person's name gets the same English name (鲨鱼 = Shaq, 奥尼尔 = Shaq).
 
-		// 2. Only attach the reasoning engine if we don't explicitly disable it
-		if (options.reasoning !== false) {
-			apiPayload.reasoning = { effort: "low" };
+Copy the Chinese exactly as written in the text. Output only JSON: {"terms":[{"zh":"...","en":"..."}]}. If there are none: {"terms":[]}`;
+
+const extractVocab = async (lines, known, signal, onLog) => {
+	const source = lines.map((l) => l.zh).join("\n");
+	const knownBlock = glossaryBlock(known, source);
+	const seen = new Set(known.map((v) => v.original));
+	const found = [];
+
+	// The whole chapter is scanned, not only its opening
+	const results = await runPool(groupBySize(lines, 12000), CONCURRENCY, async (group, _i, poolSignal) => {
+		try {
+			const user = `${knownBlock ? `KNOWN TERMS (do not list again):\n${knownBlock}\n\n` : ""}TEXT:\n${group.map((l) => l.zh).join("\n")}`;
+			const { text } = await callAI(extractionInstruction, user, { maxTokens: 4000, json: true, signal: poolSignal });
+			const terms = safeParseJson(text)?.terms;
+			if (!Array.isArray(terms)) throw new Error("unreadable JSON");
+			return terms;
+		} catch (e) {
+			if (isAbort(e, poolSignal) || isFatal(e)) throw e;
+			onLog("warning", `Pre-flight extraction failed for one section: ${e.message}`);
+			return [];
+		}
+	}, signal);
+
+	for (const t of results.flat()) {
+		const original = String(t?.zh || "").trim();
+		const translation = String(t?.en || "").trim();
+		// These get saved to your database, so reject anything suspicious
+		const valid = original.length >= 2 && original.length <= 20 && CJK.test(original) && source.includes(original)
+			&& translation && translation.length <= 60 && !CJK.test(translation) && !/[\n=]/.test(translation);
+		if (valid && !seen.has(original)) {
+			seen.add(original);
+			found.push({ original, translation, fixed: false });
+		}
+	}
+	return found;
+};
+
+// --- PROSE ---
+const proseInstruction = `You are a professional literary translator of Chinese web novels (contemporary, urban, suspense, romance, xianxia and more). Write the English a skilled novelist would write while staying faithful.
+
+FORMAT
+- Every input line starts with an id like [12]. Output exactly one English line for each id, starting with the same id.
+- Never merge, split, skip, reorder or add lines.
+- Add nothing that is not in the source: no invented details, explanations or extra dialogue. Leave nothing out.
+- Never repeat one line's translation under another id.
+- Lines under CONTEXT are for understanding only. Never translate or output them.
+- Output nothing else: no notes, no commentary, no markdown.
+
+QUALITY
+- Translate meaning, not word order. Render idioms and slang as natural English.
+- Dialogue must sound spoken. Keep each character's voice and register.
+- Preserve the tone and mood (sweet, cold, eerie, sarcastic, violent, intimate, humorous).
+- Keep tense and point of view consistent. Work out dropped subjects and pronouns from context, and follow 他 / 她 for gender.
+- Never confuse or swap characters. Keep who speaks and who acts exactly as in the original.
+- Translate everything into English, including place names, system messages, UI text and bracketed text. No Chinese or Japanese characters in the output.
+- Do not use em dashes. Use commas, periods or ellipses.
+- Online handles and nicknames are translated by meaning, never pinyin.
+- Translate endearments (小寶貝 = little darling). Render "Name + 哥 / 姐" as "Brother Name" / "Sister Name".
+
+
+NATURAL ENGLISH
+- Chinese web novels overuse 下一刻, 一瞬, 忽然, 竟是, 微微, 淡淡 and exclamation marks. Do not echo each one as "the next moment", "suddenly", "slightly" or "!". Vary them, or drop them where English does not need them. Keep "!" for real shouting or shock.
+- Every sentence must be grammatically complete, unless the original is a deliberate fragment.
+- Introduce speech with a comma only after a speech verb (He said, "..."). After an action, end the sentence first (He raised his hand. "...").
+- Units: in modern settings, convert correctly (1 斤 = 0.5 kg, about 1.1 lb; 1 里 = 0.5 km). In historical, wuxia or xianxia settings, keep the period feel (jin, li, zhang). Never relabel a number with the wrong unit (十斤 is not "ten pounds").
+- No tildes (~). Show a playful tone through wording.
+- Write chat messages as [Username]: message.
+
+DAMAGED SOURCE
+- The source may contain typos, wrong homophones (姓名 written for 性命), or words masked with *. Translate what the author clearly meant, judging from context. Never output a broken sentence or a stray asterisk because of them.`;
+
+const translateChunk = async (chunk, context, vocab, { signal, onLog, label }) => {
+	const glossary = glossaryBlock(vocab, chunk.map((l) => l.zh).join("\n"));
+	const system = glossary
+		? `${proseInstruction}\n\nMANDATORY TERMINOLOGY (use these exact English forms):\n${glossary}`
+		: proseInstruction;
+
+	const done = new Map();
+	const doubtful = new Map(); // failed a check: used only if no attempt does better
+	const usesQuotes = chunk.some((l) => ZH_QUOTE.test(l.zh));
+	const models = [PRIMARY_MODEL, PRIMARY_MODEL, FALLBACK_MODEL, FALLBACK_MODEL];
+	let lastError = null;
+
+	for (let attempt = 0; attempt < models.length; attempt++) {
+		const pending = chunk.filter((l) => !done.has(l.id)); // only redo what is missing or doubtful
+		if (!pending.length) break;
+		if (attempt === models.length - 1 && pending.every((l) => doubtful.has(l.id))) break;
+
+		// Retried lines are scattered, so show the whole section around them
+		const background = attempt === 0 ? context : [...context, ...chunk];
+		const user = `${background.length ? `CONTEXT:\n${background.map((l) => l.zh).join("\n")}\n\n` : ""}TRANSLATE:\n${formatLines(pending)}`;
+		try {
+			const { text, finishReason } = await callAI(system, user, { model: models[attempt], reasoning: PROSE_REASONING, signal });
+			const parsed = parseNumbered(text);
+			// A cut-off reply leaves its last line incomplete
+			if (finishReason === "length") parsed.delete([...parsed.keys()].pop());
+
+			const copies = findCopies(chunk, new Map([...parsed, ...done]));
+			for (const { id, zh } of pending) {
+				const en = parsed.get(id);
+				if (!en) continue;
+				if (CJK.test(en) || copies.has(id) || lineProblem(zh, en, usesQuotes)) {
+					// Among doubtful versions, prefer one without leftover Chinese
+					if (!doubtful.has(id) || !CJK.test(en)) doubtful.set(id, en);
+				} else {
+					done.set(id, en);
+				}
+			}
+			lastError = null;
+		} catch (e) {
+			if (isAbort(e, signal) || isFatal(e)) throw e;
+			lastError = e;
 		}
 
-		// 2. NEW: Native JSON Mode enforcement
-		if (options.jsonMode) {
-			apiPayload.response_format = { type: "json_object" };
+		const left = chunk.filter((l) => !done.has(l.id)).length;
+		if (left && attempt < models.length - 1) {
+			onLog("warning", `${label}: ${left} line(s) missing or suspicious${lastError ? ` (${lastError.message})` : ""}. Retrying...`);
 		}
+	}
 
-		const response = await openai.chat.completions.create(apiPayload, {
-			signal: options.signal
-		});
+	for (const [id, en] of doubtful) if (!done.has(id)) done.set(id, en);
 
-		// PATCH: Safely fallback to an empty string if OpenRouter returns null content
-		const choice = response.choices[0];
-		const content = choice?.message?.content || "";
-		const finishReason = choice?.finish_reason;
+	const missing = chunk.filter((l) => !done.has(l.id));
+	if (missing.length) {
+		throw new Error(`${label}: ${missing.length} line(s) could not be translated${lastError ? ` (${lastError.message})` : ""}.`);
+	}
+	return done;
+};
 
-		if (!content && finishReason === "length") {
-			onLog("warning", `Model exhausted max_tokens (${maxTokens}) before producing output — likely reasoning overhead.`);
-		}
-
-		return content.trim();
-	};
-
-	const callAIWithContext = async (context, mainText, systemInstruction, options = {}) => {
-		return callAI(`PREVIOUS CONTEXT (for continuity only; DO NOT retranslate or repeat):\n${context}\n\nTEXT TO TRANSLATE (new content only):\n${mainText}`, systemInstruction, options);
-	};
-
+// Compares each English line with its Chinese. Corrects "translated" in place.
+const reviewChunk = async (chunk, translated, vocab, { signal, onLog, label }) => {
+	const result = { ran: false, fixed: [], open: [] };
+	const glossary = glossaryBlock(vocab, chunk.map((l) => l.zh).join("\n"));
+	const system = `You check an English translation of a Chinese novel against the original, line by line.
+Report only SERIOUS errors: wrong meaning, wrong speaker or character, invented content, missing content, text that belongs to another line, or broken English.
+Do not report style, word choice or anything merely improvable. The source may contain typos or words masked with *: accept a translation of what was clearly meant.
+For each error give a corrected full English line, complete and faithful to that Chinese line only. No em dashes, no Chinese characters.${glossary ? `\nRequired terms:\n${glossary}` : ""}
+Output only JSON: {"issues":[{"id":12,"problem":"short reason","fix":"corrected line"}]}. If there are none: {"issues":[]}`;
+	const user = chunk.map((l) => `[${l.id}]\nZH: ${l.zh}\nEN: ${translated.get(l.id)}`).join("\n\n");
 
 	try {
-		onLog("info", `Processing Chapter with DeepSeek V4 Flash...`);
-		const { vocabDocs } = await getVocabData(bookId);
+		const { text } = await callAI(system, user, { maxTokens: 6000, json: true, signal });
+		const issues = safeParseJson(text)?.issues;
+		if (!Array.isArray(issues)) throw new Error("no usable JSON output");
+		result.ran = true;
 
-		// Sanitize first so our Pre-Flight scanner doesn't read garbage HTML
-		onLog("info", "Sanitizing source text...");
-		const normalizedContent = removeAuthorNotes(sanitizeChineseText(normalizeChapterInput(chineseTitle, chineseContent)));
+		// Flagging half the lines means the reviewer is unreliable, not that they are all wrong
+		const trusted = issues.length <= Math.max(3, chunk.length / 2);
+		const usesQuotes = chunk.some((l) => ZH_QUOTE.test(l.zh));
+		for (const issue of issues) {
+			const line = chunk.find((l) => l.id === Number(issue?.id));
+			if (!line) continue;
+			const fix = typeof issue.fix === "string" ? issue.fix.replace(/^\[\d+\]\s*/, "").replace(/\s*\n\s*/g, " ").trim() : "";
+			if (fix === translated.get(line.id)) continue;
+			const entry = { id: line.id, problem: String(issue.problem || "error").slice(0, 80) };
+			const usable = trusted && fix && !CJK.test(fix) && !lineProblem(line.zh, fix, usesQuotes)
+				&& !findCopies(chunk, new Map(translated).set(line.id, fix)).has(line.id);
+			if (usable) translated.set(line.id, fix);
+			(usable ? result.fixed : result.open).push(entry);
+		}
+	} catch (e) {
+		if (isAbort(e, signal)) throw e;
+		onLog("warning", `${label}: review skipped: ${e.message}`);
+	}
+	return result;
+};
 
-		// --- NEW: STEP 1 (PRE-FLIGHT VOCAB EXTRACTION) ---
-		onLog("info", "Pre-flight: Scanning for new terminology...");
+const translateTitle = async (title, vocab, signal, onLog) => {
+	if (!CJK.test(title || "")) return { title: (title || "").trim(), failed: false };
+	const glossary = glossaryBlock(vocab, title);
+	const system = `Translate a Chinese web novel chapter title into English.${glossary ? `\nUse these terms:\n${glossary}` : ""}
+Output only the title: no "Chapter", no numbers, no explanations. Keep very short or symbolic titles short and literal. Never refuse.`;
 
-		// Only tell it to exclude terms if we actually have terms to exclude
-		const excludeText = vocabDocs.length > 0
-			? `\nDo NOT include or overwrite these existing terms: ${vocabDocs.map(v => v.original).join(', ')}`
-			: '';
-
-		// Stricter prompt forbidding markdown
-		const extractionInstruction = `Extract NEW proper nouns from the text (Characters, Places, Organizations, Titles, and important Nicknames/aliases).
-
-TRANSLITERATION RULE (Most Important):
-Chinese fiction often phonetically transliterates foreign names. For each name, decide which case applies:
-- If the Chinese characters are a PHONETIC TRANSLITERATION of a Western name, output the REAL, STANDARD SPELLING of that name, not pinyin (e.g., 罗杰=Roger NOT Luo Jie; 麦金尼=McKinney NOT Mai Jin Ni).
-- If the name is a genuine Chinese name, use standard pinyin (e.g., 林小雨=Lin Xiaoyu).
-- Use the setting and surrounding context to decide. If the story is set outside China or the surrounding names are Western, assume transliteration.
-- For real public figures, athletes, or historical people, use their actual documented English name.
-
-ALIASES & NICKNAMES:
-If a term is a nickname or alias for another person, translate it directly to the exact same English name/nickname used for that person (e.g., 鲨鱼=Shaq, 奥尼尔=Shaq). 
-
-Format STRICTLY:
-- One entry per line: Chinese=English
-- For descriptive nicknames, use NATURAL ENGLISH SPACING ("Snow Veggie", not "SnowVeggie").
-- OUTPUT ONLY THE PAIRS. No explanations, no markdown.
-- If you find no new proper nouns, output exactly "NONE".
-
-${excludeText}`;
-
-		const extractedNewVocab = [];
-		const newVocabSet = new Set();
-
+	for (const model of [PRIMARY_MODEL, PRIMARY_MODEL, FALLBACK_MODEL]) {
 		try {
-			// 1. FRAME THE TEXT: Clearly label the input so the AI knows what to process
-			const extractionPrompt = `TEXT TO SCAN:\n${normalizedContent.slice(0, 2000)}`;
-			// Send just the first 2000 characters to cheaply identify the core entities of the chapter
-			// Use maxTokens: 1000 (plenty for a 2000 char snippet) and allow truncation
-			const newVocabRaw = await callAI(extractionPrompt, extractionInstruction, { maxTokens: 4000, throwOnLength: false, signal: abortSignal, reasoning: false });
-
-			// 2. DEBUG LOG: Let's see exactly what DeepSeek is returning
-			// onLog("info", `--- RAW PRE-FLIGHT AI OUTPUT ---\n${newVocabRaw}\n------------------------------`);
-
-			const lines = newVocabRaw.split('\n');
-
-			for (const line of lines) {
-				// Aggressively strip bolding, italics, backticks, and extra spaces
-				const cleanedLine = line.replace(/[*`_]/g, '').trim();
-
-				// Skip the "NONE" escape hatch or empty lines
-				if (!cleanedLine || cleanedLine === "NONE") continue; // Ignore the empty state output
-
-				const parsed = parseVocabLine(cleanedLine, onLog);
-				if (parsed && !newVocabSet.has(parsed.original) && !vocabDocs.find(v => v.original === parsed.original)) {
-					newVocabSet.add(parsed.original);
-					extractedNewVocab.push(parsed);
-				}
-			}
-			onLog("info", `Pre-flight found ${extractedNewVocab.length} new terms.`);
+			const { text } = await callAI(system, `Title:\n${title}`, { model, maxTokens: 800, signal });
+			const out = polishLine(text.replace(/^["“]|["”]$/g, "").replace(/^chapter\s*\d+\s*[:.\-]?\s*/i, ""));
+			if (out && out.length <= 120 && !out.includes("\n") && !CJK.test(out)) return { title: out, failed: false };
+			onLog("warning", `Unusable title output: ${out.slice(0, 80)}`);
 		} catch (e) {
-			// NEW: If it's an abort, don't fallback—stop everything immediately!
-			if (e.name === 'AbortError' || e.constructor.name === 'APIUserAbortError' || /aborted/i.test(e.message)) {
-				throw e;
-			}
-			onLog("warning", `Pre-flight vocab extraction failed: ${e.message}. Proceeding with existing DB vocab.`);
+			if (isAbort(e, signal) || isFatal(e)) throw e;
+			onLog("warning", `Title translation failed: ${e.message}`);
 		}
+	}
+	return { title: "Untitled", failed: true };
+};
 
-		// --- NEW: STEP 2 (MERGE INTO MASTER VOCAB LIST) ---
-		// Combine the database terms with the newly discovered terms BEFORE translating anything
-		const masterVocabList = [...vocabDocs, ...extractedNewVocab];
+// --- GLOSSARY CHECK AND REPAIR ---
+const hasTerm = (english, term) => {
+	const body = escapeRegex(term).replace(/\s+/g, "[\\s\\-]+");
+	return new RegExp(`(?<![A-Za-z0-9])${body}(?:s|['’]s)?(?![A-Za-z0-9])`, "i").test(english);
+};
 
+// Returns Map(lineId -> [vocab entries that are missing from that line])
+const findMissed = (lines, translated, vocab) => {
+	const sorted = [...vocab].filter((v) => v.original.length >= 2).sort((a, b) => b.original.length - a.original.length);
+	const missed = new Map();
+	for (const { id, zh } of lines) {
+		let remaining = zh;
+		for (const v of sorted) {
+			if (!remaining.includes(v.original)) continue;
+			remaining = remaining.split(v.original).join(" "); // a longer term covers the shorter ones inside it
+			if (hasTerm(translated.get(id), v.translation)) continue;
+			if (!missed.has(id)) missed.set(id, []);
+			missed.get(id).push(v);
+		}
+	}
+	return missed;
+};
 
-		// --- STEP 3: TRANSLATE TITLE (Using Master Vocab) ---
-		onLog("info", "Translating title...");
+const repairLines = async (lines, translated, missed, signal, onLog) => {
+	const targets = lines.filter((l) => missed.has(l.id));
+	const system = `You fix terminology in a translated novel. Each item has an id, the Chinese line, the current English and the required English terms.
+Edit each English line as little as possible so it uses the required terms naturally. Output one line per item in the form [id] corrected English. No other text.`;
 
-		// Inject only the terms that actually appear in the title to keep the prompt light
-		const activeTitleVocab = masterVocabList.filter(v => chineseTitle.includes(v.original));
-		const titleVocabString = activeTitleVocab.map(v => `${v.original}=${v.translation}`).join('\n');
-
-		const titleVocabSection = titleVocabString
-			? `MANDATORY TERMINOLOGY:\nUse these translations if they appear:\n${titleVocabString}\n\n`
-			: '';
-
-		const metaInstruction = `You are translating a Chinese web novel chapter title.
-		${titleVocabSection}Rules:
-		- Output ONLY the translated title.
-		- Do NOT add "Chapter", numbers, explanations, or extra words.
-		- NEVER output Chinese characters.
-		- If the title is very short, symbolic, or unusual (for example a single letter or symbol), keep it short and literal. Do NOT expand it into a words.
-		- Never refuse the title and never say it is invalid.
-
-		Translate this title:`;
-
-
-		let translatedTitleRaw = "";
-		let titleAttempt = 0;
-		let titleSuccess = false;
-
-		while (!titleSuccess && titleAttempt < 3) {
-			try {
-				// Frame the user prompt so it doesn't just echo the Chinese
-				translatedTitleRaw = await callAI(`Title to translate:\n${chineseTitle}`, metaInstruction, { maxTokens: 800, signal: abortSignal });
-
-				// Reject empty outputs, extreme length (AI chatting), AI refusals, AND any leaked Chinese characters
-				if (
-					!translatedTitleRaw ||
-					translatedTitleRaw.length > 100 ||
-					/invalid|placeholder|does not contain|please provide/i.test(translatedTitleRaw) ||
-					/[\u4e00-\u9fa5]/.test(translatedTitleRaw)
-				) {
-					throw new Error(`Invalid title output (length, refusal, or leaked Chinese): ${translatedTitleRaw}`);
-				}
-
-				titleSuccess = true;
-			} catch (e) {
-				// NEW: If aborted, break out of the retry loop instantly
-				if (e.name === 'AbortError' || e.constructor.name === 'APIUserAbortError' || /aborted/i.test(e.message)) {
-					throw e;
-				}
-				titleAttempt++;
-				onLog("warning", `Title translation attempt ${titleAttempt} failed: ${e.message}`);
-				if (titleAttempt >= 3) {
-					// Ultimate fallback to an English string, not the original Chinese
-					translatedTitleRaw = "Untitled";
+	try {
+		await runPool(groupBySize(targets, CHUNK_CHARS), CONCURRENCY, async (group, _i, poolSignal) => {
+			const user = group.map((l) =>
+				`[${l.id}]\nChinese: ${l.zh}\nEnglish: ${translated.get(l.id)}\nRequired: ${missed.get(l.id).map((v) => `${v.original}=${v.translation}`).join("; ")}`
+			).join("\n\n");
+			const { text } = await callAI(system, user, { signal: poolSignal });
+			const parsed = parseNumbered(text);
+			for (const { id } of group) {
+				const fixed = parsed.get(id);
+				const before = translated.get(id);
+				// Reject anything that is clearly not a light edit of the same line
+				if (fixed && !CJK.test(fixed) && fixed.length > before.length * 0.6 && fixed.length < before.length * 1.6 + 30) {
+					translated.set(id, polishLine(fixed));
 				}
 			}
+		}, signal);
+	} catch (e) {
+		if (isAbort(e, signal)) throw e;
+		onLog("warning", `Glossary repair skipped: ${e.message}`);
+	}
+};
+
+// --- MAIN ---
+const translateChapter = async (chineseTitle, chineseContent, bookId, bookTitle, onLog = () => { }, abortSignal) => {
+	try {
+		onLog("info", "Sanitizing source text...");
+		const source = removeAuthorNotes(sanitizeChineseText(normalizeChapterInput(chineseTitle, chineseContent)));
+		const lines = tidySceneBreaks(rejoinSplitParagraphs(toLines(source))).map((zh, i) => ({ id: i + 1, zh }));
+		if (!lines.length) throw new Error("Chapter is empty after cleanup.");
+
+		const vocabDocs = await getVocabDocs(bookId);
+
+		onLog("info", "Pre-flight: Scanning for new terminology...");
+		const newVocab = await extractVocab(lines, vocabDocs, abortSignal, onLog);
+		onLog("info", `Pre-flight found ${newVocab.length} new terms.`);
+		const vocab = [...vocabDocs, ...newVocab];
+
+		// Lines with no words (e.g. "***", "……") pass through untouched
+		const translatable = lines.filter((l) => /[\p{L}\p{N}]/u.test(l.zh));
+		const chunks = groupBySize(translatable, CHUNK_CHARS);
+		onLog("info", `Translating title and ${chunks.length} chunk(s) in parallel...`);
+
+		// Title and chunks share one pool, so a failure or abort cancels them all
+		const jobs = [{ title: true }, ...chunks.map((chunk, i) => ({ chunk, i }))];
+		const [titleResult, ...chunkResults] = await runPool(jobs, CONCURRENCY, async (job, _n, signal) => {
+			if (job.title) return translateTitle(chineseTitle, vocab, signal, onLog);
+			const start = translatable.indexOf(job.chunk[0]);
+			const context = translatable.slice(Math.max(0, start - CONTEXT_LINES), start);
+			const result = await translateChunk(job.chunk, context, vocab, { signal, onLog, label: `Chunk ${job.i + 1}/${chunks.length}` });
+			const review = REVIEW
+				? await reviewChunk(job.chunk, result, vocab, { signal, onLog, label: `Chunk ${job.i + 1}/${chunks.length}` })
+				: null;
+			onLog("info", `Chunk ${job.i + 1}/${chunks.length} done.`);
+			return { result, review };
+		}, abortSignal);
+
+		const translated = new Map(lines.map((l) => [l.id, l.zh.replace(/……/g, "...")]));
+		for (const { result } of chunkResults) for (const [id, en] of result) translated.set(id, polishLine(en));
+
+		// Replace any leaked Chinese terms (longest first). Existing English is left alone.
+		const cleanedTitle = titleResult.title;
+		const byLength = [...vocab].filter((v) => v.original.length >= 2).sort((a, b) => b.original.length - a.original.length);
+		for (const [id, en] of translated) {
+			if (!CJK.test(en)) continue;
+			let out = en;
+			for (const v of byLength) out = out.split(v.original).join(` ${v.translation} `);
+			translated.set(id, out.replace(/ {2,}/g, " ").trim());
 		}
 
-		// Enforce using the Master List
-		const { output: fixedTitle } = enforceCanonicalVocab(translatedTitleRaw, masterVocabList, chineseTitle);
-		const cleanedTitle = fixedTitle.replace(/^chapter\s*\d+:?\s*/i, '').trim();
-
-
-		// --- STEP 4: TRANSLATE PROSE (Using Master Vocab) ---
-		onLog("info", "Chunking prose...");
-		const chunks = chunkText(normalizedContent, 2500);
-		onLog("info", `Chapter split into ${chunks.length} safe chunks.`);
-
-		let finalTranslatedChunks = [];
-
-		for (let i = 0; i < chunks.length; i++) {
-			const chunk = chunks[i];
-			onLog("info", `Translating Chunk ${i + 1}/${chunks.length}...`);
-
-			// Inject ONLY the vocab that appears in this specific 2500-character chunk
-			const activeChunkVocab = masterVocabList.filter(v => chunk.text.includes(v.original));
-			const activeChunkVocabString = activeChunkVocab.map(v => `${v.original}=${v.translation}`).join('\n');
-
-			const proseVocabSection = activeChunkVocabString ? `MANDATORY TERMINOLOGY:\nYou MUST use these exact translations whenever the corresponding Chinese terms appear:\n${activeChunkVocabString}\n\nDo not invent alternative names, spellings, or variations. Keep names compact and consistent. Avoid inserting unnecessary spaces into romanized names.\n\n` : '';
-
-			const proseInstruction = `You are a professional literary translator specializing in Chinese web novels (including contemporary, urban, suspense, romance, and xianxia).
-
-${proseVocabSection}CORE RULES:
-- Translate STRICTLY paragraph by paragraph. PRESERVE EVERY SINGLE LINE BREAK. Do not merge short paragraphs or dialogue lines together.
-- Output ONLY the translated story prose. No explanations, notes, or comments.
-- Do not use the "Original [English]" format for system text or foreign languages. Output ONLY the English translation.
-- TRANSLATE ALL ASIAN CHARACTERS. Do not leave any Chinese or Japanese text in the English output, even for system prompts, UI text, or stylized brackets.
-- Prioritize natural, fluent, and elegant literary English over literal word-for-word translation.
-- Translate all place names and locations into English
-- Preserve the original tone, atmosphere, and narrative voice exactly (sweet, cold, eerie, humorous, violent, tender, etc.).
-- When the original creates a specific mood (especially eerie, unsettling, sarcastic, or intimate), actively maintain that mood in English.
-
-IMPORTANT:
-- Do not confuse or interchange character names.
-- Preserve who is speaking and who is acting exactly as in the original.
-- Do not repeat previous scenes or paragraphs.
-- Keep English name spacing natural (e.g. "An Xun", not "AnXun").
-- Never replace one character’s name with another character’s name.
-
-NAME & TERM HANDLING:
--- Always use the mandatory terminology provided.
-- For real names, keep consistent romanization.
-- For nicknames and online handles, prefer natural English renderings when they are clearer and more readable than pure pinyin.
-- Keep each character’s identity consistent.
-
-ANTI-DUPLICATION RULES:
-- Do not repeat scenes, paragraphs, or events already translated.
-- If context is provided, continue forward only. Never retell prior content.
-- Each event should appear once unless the original itself repeats it.
-
-STYLE GUIDELINES:
-- Avoid stiff or overly literal phrasing. Prefer what a skilled English novelist would write.
-- Dialogue should sound natural when spoken aloud.
-- Action scenes should be sharp and clear.
-- Emotional or atmospheric scenes should retain their original impact.
-- Do not flatten distinctive stylistic choices from the Chinese text.
-
-When in doubt, choose the version that reads most naturally in English while staying faithful to the meaning and tone.`;
-
-			// Simplified structural error handling loop
-			let attempt = 0;
-			let chunkSuccess = false;
-
-			while (!chunkSuccess && attempt < 3) {
-				try {
-					let result = chunk.context
-						? await callAIWithContext(chunk.context, chunk.text, proseInstruction, { signal: abortSignal })
-						: await callAI(chunk.text, proseInstruction, { signal: abortSignal });
-
-					// NEW: empty response guard
-					if (!result || !result.trim()) {
-						throw new Error(`Empty model response for chunk ${i + 1}.`);
-					}
-
-					const transParas = countParagraphs(result);
-					const minAcceptable = Math.floor(chunk.paraCount * 0.75);
-
-					if (transParas < minAcceptable) {
-						throw new Error(`Truncation detected: Returned ${transParas} paragraphs, expected ${chunk.paraCount}.`);
-					}
-
-					if (looksAbruptlyCut(result)) {
-						throw new Error(
-							`Truncation detected: Chunk appears to end mid-sentence ("${result.trim().slice(-40)}").`
-						);
-					}
-
-					// const lastChar = result.trim().slice(-1);
-					// if (!/[.!?”"’'~\]》—…,:]/.test(lastChar)) {
-					// 	throw new Error(`Truncation detected: Output ended abruptly without terminal punctuation (ends with "${lastChar}").`);
-					// }
-
-					finalTranslatedChunks.push(result);
-					chunkSuccess = true;
-				} catch (e) {
-					// NEW: If aborted, stop retrying chunks immediately
-					if (e.name === 'AbortError' || e.constructor.name === 'APIUserAbortError' || /aborted/i.test(e.message)) {
-						throw e;
-					}
-					attempt++;
-					if (attempt >= 3) throw e;
-					onLog("warning", `Truncation validation failed. Retrying Chunk ${i + 1} (Attempt ${attempt}/3)...`);
-				}
-			}
+		let missed = findMissed(translatable, translated, vocab);
+		if (missed.size) {
+			onLog("info", `Correcting glossary terms in ${missed.size} line(s)...`);
+			await repairLines(translatable, translated, missed, abortSignal, onLog);
+			missed = findMissed(translatable, translated, vocab);
 		}
 
-		onLog("info", "Translation successful 👍🏼 Combining chunks...");
-		let combinedContent = finalTranslatedChunks.join('\n\n');
+		const translatedContent = lines.map((l) => translated.get(l.id)).join("\n\n");
 
-		// Run Smart Deduplication
-		const { cleanedText, duplicateCount } = removeNearDuplicateParagraphs(combinedContent);
-		combinedContent = cleanedText;
-
-		// Punctuation Cleanup (Em-dash replacement)
-		// 1. Scene Separators: Dashes on a line by themselves -> replace with a clean line break
-		let finalCleanedContent = combinedContent.replace(/^\s*[—–-]{2,}\s*$/gm, '\n\n');
-
-		// 2. Smart Inline Dashes: Check for preceding punctuation
-		finalCleanedContent = finalCleanedContent.replace(/([.!?,;:"'”’\]]?)\s*(?:—|——|--)\s*/g, (match, punctuation) => {
-			if (punctuation) {
-				// If it ends with punctuation (e.g. "flushing. ——"), remove the dash and leave a space
-				return punctuation + ' ';
-			} else {
-				// Otherwise (e.g. "take it apart —— sell"), replace the dash with a comma and a space
-				return ', ';
-			}
-		});
-
-		// 3. Dialogue Colon Replacement
-		// Converts: He said: "Hello" -> He said, "Hello"
-		// Matches standard colons or Chinese full-width colons right before any quote mark
-		finalCleanedContent = finalCleanedContent.replace(/[：:](\s*)(?=["'“‘])/g, ',$1');
-
-		// 4. Normalize Pinyin (Run this BEFORE the enforcer!)
-		finalCleanedContent = normalizeSpacedPinyin(
-			finalCleanedContent,
-			masterVocabList.map(v => v.translation)
-		);
-
-		// Final enforcement across all combined chunks
-		const { output: enforcedContent, corrections } = enforceCanonicalVocab(finalCleanedContent, masterVocabList, normalizedContent);
-		if (corrections.length > 0) {
-			onLog("warning", `🔧 Fixed ${corrections.length} leaked Chinese terms post-translation.`);
-		}
-
-		finalCleanedContent = enforcedContent;
-
-
-		// --- STEP 4: THE QUALITY SCORING ENGINE ---
-		onLog("info", "Calculating Translation Quality Score...");
+		// --- QUALITY SCORE ---
 		let qualityScore = 100;
 		const scoreReasons = [];
-
-		const expectedParas = chunks.reduce((sum, chunk) => sum + chunk.paraCount, 0);
-		const actualParas = countParagraphs(finalCleanedContent);
-		const paraDiff = Math.abs(expectedParas - actualParas);
-
-		if (paraDiff > 0) {
-			const penalty = Math.round(Math.min(paraDiff * 1.2, 18)); // Cap + softer
+		const penalize = (penalty, reason) => {
 			qualityScore -= penalty;
-			scoreReasons.push(`Structure Penalty (-${penalty}): Expected ${expectedParas} paragraphs, got ${actualParas}.`);
-		}
-
-		// Severe penalty for AI hallucinations/repetitions
-		if (duplicateCount > 0) {
-			const penalty = duplicateCount * 12; // -12 points per duplicated paragraph
-			qualityScore -= penalty;
-			scoreReasons.push(`Repetition Penalty (-${penalty}): Detected and stripped ${duplicateCount} duplicated or highly repetitive paragraph(s) from the AI output.`);
-		}
-
-		// Check Title for Asian Characters
-		const titleAsianCharacters = cleanedTitle.match(/[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]/g) || [];
-		if (titleAsianCharacters.length > 0) {
-			const penalty = 15; // Heavy penalty since a Chinese title breaks the UI experience
-			qualityScore -= penalty;
-			scoreReasons.push(`Title Penalty (-${penalty}): The chapter title failed to translate and still contains Chinese characters.`);
-		}
-
-		// Check Content for Asian Characters
-		const asianCharacters = finalCleanedContent.match(/[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]/g) || [];
-		if (asianCharacters.length > 0) {
-			const penalty = asianCharacters.length * 2; // -2 points per untranslated character
-			qualityScore -= penalty;
-			scoreReasons.push(`Translation Penalty (-${penalty}): Found ${asianCharacters.length} untranslated Asian characters.`);
-		}
-
-		// Check C: Glossary Adherence — first pass (to find what needs fixing)
-		const usedVocab = masterVocabList.filter(v => normalizedContent.includes(v.original));
-		const chineseParagraphs = normalizedContent.split(/\n+/).filter(p => p.trim());
-
-		const scanForMissedTerms = (englishText) => {
-			const missed = [];
-			const missedData = [];
-
-			const englishParas = englishText.split(/\n+/).map(p => p.trim()).filter(Boolean);
-
-			// We already calculated chineseParagraphs outside this scope
-			const canDoLineByLine = englishParas.length === chineseParagraphs.length;
-
-			usedVocab.forEach(v => {
-				// 1. Create a strict word-boundary regex
-				const escapedTerm = escapeRegex(v.translation).replace(/\s+/g, '[\\s\\-]+');
-
-				// \b checks for word boundaries, so "Shaq" won't match inside "Shaquille"
-				// (?:s|'s)? allows for plurals or possessives (e.g., "Shaq's")
-				const strictRegex = new RegExp(`\\b${escapedTerm}(?:s|'s)?\\b`, 'i');
-
-				const missedInParas = [];
-
-				if (canDoLineByLine) {
-					// 2. Precise Paragraph-by-Paragraph Check
-					chineseParagraphs.forEach((zhPara, index) => {
-						if (zhPara.includes(v.original)) {
-							const enPara = englishParas[index];
-							// If the Chinese has the term, but this exact English paragraph DOES NOT
-							if (enPara && !strictRegex.test(enPara)) {
-								missedInParas.push(index + 1);
-							}
-						}
-					});
-
-					if (missedInParas.length > 0) {
-						missedData.push({ term: v.translation, original: v.original, paragraphs: missedInParas });
-						missed.push(`"${v.translation}" (Para ${missedInParas.join(", ")})`);
-					}
-				} else {
-					// 3. Fallback Document-Level Check (if paragraph counts drifted)
-					if (!strictRegex.test(englishText)) {
-						const foundInParas = [];
-						chineseParagraphs.forEach((para, index) => {
-							if (para.includes(v.original)) foundInParas.push(index + 1);
-						});
-						missedData.push({ term: v.translation, original: v.original, paragraphs: foundInParas });
-						const locationStr = foundInParas.length > 0 ? ` (Para ${foundInParas.join(", ")})` : "";
-						missed.push(`"${v.translation}"${locationStr}`);
-					}
-				}
-			});
-
-			return { missed, missedData };
+			scoreReasons.push(reason(penalty));
 		};
 
-		let { missed: missedTerms, missedData: missedTermsData } = scanForMissedTerms(finalCleanedContent);
+		if (titleResult.failed) penalize(15, (p) => `Title Penalty (-${p}): The chapter title failed to translate.`);
 
-		// Attempt to auto-fix synonym drift (cases enforceCanonicalVocab can't catch)
-		if (missedTermsData.length > 0) {
-			onLog("info", `Attempting to correct ${missedTermsData.length} missed glossary term(s)...`);
-			finalCleanedContent = await correctMissedVocabTerms(finalCleanedContent, chineseParagraphs, missedTermsData, callAI, onLog, abortSignal);
+		const leftovers = (translatedContent.match(CJK_ALL) || []).length;
+		if (leftovers) penalize(leftovers * 2, (p) => `Translation Penalty (-${p}): Found ${leftovers} untranslated Asian characters.`);
 
-			// Re-scan after correction so the score reflects the fixed text
-			const rescan = scanForMissedTerms(finalCleanedContent);
-			missedTerms = rescan.missed;
-			missedTermsData = rescan.missedData;
-		}
-
-		if (missedTerms.length > 0) {
-			const penalty = Math.min(missedTerms.length * 3, 15);
-			qualityScore -= penalty;
-			scoreReasons.push(`Glossary Penalty (-${penalty}): Missed ${missedTerms.length} term(s) → ${missedTerms.join(", ")} from the vocabulary database.`);
-		}
-
-		// --- 5. Grammar & Syntax Check (AI-Powered) ---
-		onLog("info", "Running Grammar & Syntax analysis...");
-		try {
-			const grammarInstruction = `You are an expert English copyeditor reviewing a translated web novel.
-
-!!! URGENT DIRECTIVE FOR YOUR INTERNAL REASONING !!!
-DO NOT evaluate this text line-by-line in your thinking process.
-Keep your internal thinking to LESS THAN 50 WORDS total. Skim quickly.
-If no catastrophic errors jump out, immediately output the JSON.
-
-CRITICAL RULES:
-- DO NOT rewrite the text.
-- Count only MAJOR problems: broken sentences, garbled syntax, nonsensical phrasing, OR AI conversational injections (e.g., "Here is the translation", "I need more context", "As an AI").
-- Output ONLY a valid JSON object.
-
-Format exactly like this:
-{"majorErrorsCount": 0, "examples": ["brief snippet of error 1", "brief snippet of error 2"]}
-If no major errors are found, output exactly: {"majorErrorsCount": 0, "examples": []}`;
-
-			// Pass the final, fully-corrected content to the AI for grading
-			const grammarResultRaw = await callAI(finalCleanedContent, grammarInstruction, {
-				maxTokens: 2000,
-				signal: abortSignal,
-				jsonMode: true
-			});
-
-			// Use Claude's bulletproof parser
-			const grammarResult = safeParseJson(grammarResultRaw);
-
-			if (!grammarResult) {
-				onLog("warning", "Grammar check skipped: no usable JSON output found.");
-			} else {
-				onLog("info", `Grammar check complete: Found ${grammarResult.majorErrorsCount} major errors.`);
-
-				if (grammarResult.majorErrorsCount > 0) {
-					const penalty = Math.min(grammarResult.majorErrorsCount, 8) * 2;
-					qualityScore -= penalty;
-
-					const exampleText = grammarResult.examples && grammarResult.examples[0]
-						? ` (e.g., "${grammarResult.examples[0]}")`
-						: "";
-
-					scoreReasons.push(`Grammar Penalty (-${penalty}): Detected ${grammarResult.majorErrorsCount} major syntax or grammatical issue(s)${exampleText}.`);
-				} else {
-					scoreReasons.push("Grammar & Syntax Check: Passed flawlessly (0 major errors).");
-				}
+		const byTerm = new Map();
+		for (const [id, terms] of missed) {
+			for (const v of terms) {
+				if (!byTerm.has(v.original)) byTerm.set(v.original, { term: v.translation, original: v.original, paragraphs: [] });
+				byTerm.get(v.original).paragraphs.push(id);
 			}
-		} catch (e) {
-			if (e.name === 'AbortError' || e.constructor.name === 'APIUserAbortError' || /aborted/i.test(e.message)) throw e;
-			onLog("warning", `Grammar check skipped due to API error: ${e.message}`);
+		}
+		const missedTermsData = [...byTerm.values()];
+		if (missedTermsData.length) {
+			const list = missedTermsData.map((m) => `"${m.term}" (Para ${m.paragraphs.join(", ")})`).join(", ");
+			penalize(Math.min(missedTermsData.length * 3, 15), (p) => `Glossary Penalty (-${p}): Missed ${missedTermsData.length} term(s) → ${list}.`);
 		}
 
-		qualityScore = Math.max(0, Math.min(100, Math.round(qualityScore)));
+		// Lines that still fail a check after every retry: worth reading before you publish
+		const usesQuotes = translatable.some((l) => ZH_QUOTE.test(l.zh));
+		const copies = findCopies(translatable, translated);
+		const suspects = translatable
+			.map((l) => ({ id: l.id, problem: copies.has(l.id) ? "possible duplicate" : lineProblem(l.zh, translated.get(l.id), usesQuotes) }))
+			.filter((x) => x.problem);
+		const describe = (list) => list.map((x) => `Para ${x.id}: ${x.problem}`).join("; ");
+		if (suspects.length) {
+			penalize(Math.min(suspects.length * 3, 15), (p) => `Suspicious Lines (-${p}): please read ${describe(suspects)}.`);
+		}
+
+		if (REVIEW) {
+			const reviews = chunkResults.map((c) => c.review);
+			const open = reviews.flatMap((x) => x.open);
+			const fixed = reviews.flatMap((x) => x.fixed);
+			const skipped = reviews.filter((x) => !x.ran).length;
+			if (open.length) penalize(Math.min(open.length * 2, 16), (p) => `Accuracy Penalty (-${p}): unresolved ${describe(open)}.`);
+			if (fixed.length) scoreReasons.push(`Accuracy Review: corrected ${fixed.length} line(s): ${describe(fixed)}.`);
+			if (skipped) scoreReasons.push(`Accuracy Review: could not check ${skipped} of ${reviews.length} chunk(s).`);
+			else if (!open.length && !fixed.length) scoreReasons.push("Accuracy Review: Passed (no serious errors).");
+		}
 
 		return {
 			translatedTitle: cleanedTitle,
-			translatedContent: finalCleanedContent,
-			newVocabItems: extractedNewVocab, // Return the Pre-Flight terms so your controller saves them
-			qualityScore,
+			translatedContent,
+			newVocabItems: newVocab,
+			qualityScore: Math.max(0, Math.min(100, Math.round(qualityScore))),
 			scoreReasons,
-			missedTermsData
+			missedTermsData,
 		};
-
 	} catch (error) {
 		onLog("error", `Agent Error: ${error.message}`);
 		throw error;
@@ -1058,11 +644,10 @@ If no major errors are found, output exactly: {"majorErrorsCount": 0, "examples"
 };
 
 const clearVocabCache = (bookId) => {
-	vocabCache.delete(bookId);
+	vocabCache.delete(String(bookId));
 };
 
-const resetModelQuotaState = () => {
-	primaryQuotaExhausted = false;
-};
+// Kept so existing imports still work
+const resetModelQuotaState = () => { };
 
 module.exports = { translateChapter, clearVocabCache, resetModelQuotaState };
